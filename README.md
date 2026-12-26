@@ -1,6 +1,6 @@
 # 🦛 Gobble
 
-[![CI](https://github.com/ng/gobble/actions/workflows/ci.yml/badge.svg)](https://github.com/ng/gobble/actions/workflows/ci.yml)
+[![CI](https://github.com/ng/gobble/actions/workflows/ci.yml/badge.svg)](https://github.com/ng/gobble/actions/workflows/ci.yml) [![Codecov](https://codecov.io/gh/ng/gobble/branch/main/graph/badge.svg)](https://app.codecov.io/github/ng/gobble)
 
 **Hungry for disk space.** Gobble finds Git worktrees, build directories and Claude Code scratchpads on your Mac. Start with a report, then pick a build directory to move to Trash.
 

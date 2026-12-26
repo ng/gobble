@@ -7,6 +7,7 @@ use std::{
     process::Command,
 };
 
+/// Pairs of checkout-relative build paths and the project markers required for cleanup.
 pub const OUTPUTS: &[(&str, &str)] = &[
     ("target", "Cargo.toml"),
     (".next", "package.json"),
@@ -32,6 +33,11 @@ struct Size {
 }
 
 #[derive(Default, Serialize)]
+/// The JSON report shared by terminal output and automation.
+///
+/// Directory sizes are allocated bytes measured by `du`. Hard links and
+/// filesystem clones can share storage across entries. Check `warnings`
+/// before treating an empty result as evidence that nothing was found.
 pub struct Report {
     trees: Vec<Tree>,
     directories: Vec<Size>,
@@ -226,6 +232,12 @@ fn inspect(t: &mut Tree, repo: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Discover repositories at or below `root` and follow Git's worktree registrations.
+///
+/// `trees` enables local status and commit containment checks for linked
+/// worktrees. `caches` measures [OUTPUTS] for all checkouts, including the
+/// primary one. Paths outside the search root can appear in either report.
+/// No network fetch is requested, so remote-tracking refs may be stale.
 pub fn scan(root: &Path, trees: bool, caches: bool) -> Result<Report> {
     let root = root.canonicalize()?;
     let mut report = Report::default();
@@ -263,6 +275,9 @@ pub fn scan(root: &Path, trees: bool, caches: bool) -> Result<Report> {
     }
     Ok(report.finish())
 }
+/// Measure Claude scratchpads owned by the current user's temporary namespace.
+///
+/// An absent namespace is a successful, empty result.
 pub fn scratch() -> Result<Report> {
     let id = Command::new("id").arg("-u").output()?;
     let uid: u32 = std::str::from_utf8(&id.stdout)?.trim().parse()?;

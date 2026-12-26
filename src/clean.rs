@@ -107,6 +107,14 @@ fn check_busy(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Preview the selected build directory or send it to the macOS Trash.
+///
+/// Both modes validate the project, inspect the contents and look for
+/// open files belonging to the current user. Apply mode repeats path
+/// validation before invoking the system Trash utility. These checks do
+/// not lock the directory against concurrent changes.
+///
+/// Returns an error if a safety check fails or Trash does not move the path.
 pub fn run(input: &Path, apply: bool) -> Result<Report> {
     let path = validate(input)?;
     let mut report = Report::default();

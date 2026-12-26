@@ -119,3 +119,46 @@ fn refuses_open_file() {
         "{out:?}"
     );
 }
+
+#[test]
+fn missing_checkout_is_reported_without_pruning() {
+    let f = Fixture::new("stale");
+    f.git(&["worktree", "add", "--detach", "temporary"]);
+    fs::remove_dir_all(f.0.join("temporary")).unwrap();
+    for _ in 0..2 {
+        let report = f.report(&["trees", "--json"]);
+        let tree = &report["trees"][0];
+        assert_eq!(tree["prunable"], true);
+        assert!(tree["dirty"].is_null());
+        assert!(tree["branch"].is_null());
+    }
+}
+
+#[test]
+fn caches_measure_projects_without_reporting_trees() {
+    let f = Fixture::new("caches");
+    f.git(&["worktree", "add", "--detach", ".claude/worktrees/demo"]);
+    fs::create_dir_all(f.0.join(".claude/worktrees/demo/target")).unwrap();
+    let report = f.report(&["caches", "--json"]);
+    assert!(report["trees"].as_array().unwrap().is_empty());
+    assert_eq!(report["directories"].as_array().unwrap().len(), 1);
+    let output = f.run(&["caches"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("demo/target"));
+}
+
+#[test]
+fn cleanup_requires_project_marker_and_ignore_rule() {
+    let f = Fixture::new("terraform");
+    fs::create_dir_all(f.0.join(".terraform/providers")).unwrap();
+    let args = ["clean", ".terraform/providers"];
+    assert!(!f.run(&args).status.success());
+    f.write("main.tf", "");
+    f.write(".gitignore", "!/.terraform/providers/");
+    assert!(!f.run(&args).status.success());
+    f.write(".gitignore", "/.terraform/");
+    let preview = f.run(&args);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Preview only"));
+    assert!(f.0.join(".terraform/providers").exists());
+}

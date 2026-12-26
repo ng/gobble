@@ -1,3 +1,20 @@
+//! Gobble inspects development workspaces on macOS.
+//!
+//! [Workspace scans](audit::scan) combine Git metadata with per-directory
+//! disk usage. [Scratchpad scans](audit::scratch) stay separate because a
+//! scratchpad can itself contain a linked checkout.
+//!
+//! All commands are read-only unless the caller explicitly requests
+//! `clean PATH --apply`. See [the cleanup checks](clean::run) for limits.
+//!
+//! # Examples
+//!
+//! ```sh
+//! gobble scan --root ~/Documents/GitHub
+//! gobble trees --json
+//! gobble clean ./target
+//! ```
+
 mod audit;
 mod clean;
 
