@@ -8,10 +8,11 @@ With Homebrew and the Xcode Command Line Tools installed, run
 
 ```sh
 brew tap ng/gobble https://github.com/ng/gobble
+brew trust --formula ng/gobble/gobble
 brew install ng/gobble/gobble
 ```
 
-The formula builds from source. To build directly with a recent stable Rust toolchain, run `cargo install --locked --path .` from this checkout.
+The [formula](Formula/gobble.rb) builds from source. The trust command authorizes this formula only. Skip that line on older Homebrew versions without the trust command. To build directly with a recent stable Rust toolchain, run `cargo install --locked --path .` from this checkout.
 
 ## Explore
 
