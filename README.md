@@ -1,6 +1,10 @@
 # 🦛 Gobble
 
+[![CI](https://github.com/ng/gobble/actions/workflows/ci.yml/badge.svg)](https://github.com/ng/gobble/actions/workflows/ci.yml)
+
 **Hungry for disk space.** Gobble finds Git worktrees, build directories and Claude Code scratchpads on your Mac. Start with a report, then pick a build directory to move to Trash.
+
+![Gobble scan showing locked, changed and clean worktrees and their build sizes](docs/images/scan.png)
 
 ## Install
 
@@ -43,6 +47,8 @@ gobble clean ./target
 gobble clean ./target --apply
 ```
 
+![A cleanup preview for a six MiB Rust target directory](docs/images/clean.png)
+
 Only the second command moves anything. It uses macOS `/usr/bin/trash`. Restore the item from Trash if needed. Disk space returns after the item is removed from Trash. Gobble never empties it.
 
 The path is relative to your shell, independent of `--root`. Gobble checks the directory name, project marker, Git ignore rules, tracked files, open files for your user via `lsof`, and selected sensitive names such as `.env`, private keys and nested Git checkouts. It refuses directory symlink targets and mounted filesystems with a different device ID. These checks are best effort. Stop builds first and review ignored files for anything you need. Gobble cannot detect every active process or custom file.
@@ -53,6 +59,11 @@ The path is relative to your shell, independent of `--root`. Gobble checks the d
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo doc --locked --no-deps --document-private-items
 ```
 
 Tests use temporary repositories and never empty Trash or remove real worktrees.
+
+The [CI workflow](https://github.com/ng/gobble/actions/workflows/ci.yml) saves Rust documentation and an LCOV report for 14 days. Open `gobble/index.html` in the extracted documentation. To reproduce coverage locally, install `cargo-llvm-cov` and the Rust `llvm-tools-preview` component, then run `cargo llvm-cov --locked`.
+
+Screenshots show CLI output from disposable sample repositories with the temporary directory abbreviated to `~/sample`.
