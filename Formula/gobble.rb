@@ -12,7 +12,14 @@ class Gobble < Formula
   end
 
   test do
-    assert_match "Gobble", shell_output("#{bin}/gobble --help")
+    assert_match "Usage: gobble", shell_output("#{bin}/gobble --help")
+    assert_equal "gobble #{version}", shell_output("#{bin}/gobble --version").strip
+    system "git", "init", "-q"
+    (testpath/"target").mkpath
+    (testpath/"target/example").write "example"
+    report = JSON.parse(shell_output("#{bin}/gobble scan --json"))
+    assert_empty report.fetch("warnings")
+    assert_equal [(testpath/"target").realpath.to_s], report.fetch("directories").map { |d| d.fetch("path") }
     assert_empty JSON.parse(shell_output("#{bin}/gobble trees --json")).fetch("trees")
   end
 end
