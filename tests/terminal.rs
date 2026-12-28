@@ -6,12 +6,18 @@ use std::{fs, process::Command};
 // A pipe would skip all interactive rendering. Use a real terminal and send
 // only an empty line, so even a regression in the prompt can't receive "yes".
 fn terminal(f: &Fixture, width: u16, args: &[&str]) -> String {
+    run_in_terminal(
+        f,
+        width,
+        args,
+        std::path::Path::new(env!("CARGO_BIN_EXE_gobble")),
+    )
+}
+
+fn run_in_terminal(f: &Fixture, width: u16, args: &[&str], binary: &std::path::Path) -> String {
     let out = Command::new("python3")
-        .args([
-            "-c",
-            include_str!("terminal.py"),
-            env!("CARGO_BIN_EXE_gobble"),
-        ])
+        .args(["-c", include_str!("terminal.py")])
+        .arg(binary)
         .arg(width.to_string())
         .args(args)
         .env("TERM", "xterm-256color")
@@ -105,4 +111,37 @@ fn broken_checkout_is_not_an_empty_scan() {
     let out = terminal(&f, 80, &["caches", "--root", "broken"]);
     assert!(out.contains("No build folders were measured. Check the warnings."));
     assert!(out.contains("Warning:"));
+}
+
+#[test]
+fn root_with_control_characters_has_no_pasteable_batch_command() {
+    let f = Fixture::new("control");
+    let root = "two\nlines";
+    fs::create_dir(f.0.join("target")).unwrap();
+    std::os::unix::fs::symlink(&f.0, f.0.join(root)).unwrap();
+    let out = terminal(&f, 90, &["caches", "--root", root]);
+    assert!(out.contains("Build folders to check"));
+    assert!(!out.contains("gobble all"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn packaged_shortcut_is_advertised_and_asks_before_moving_files() {
+    let f = Fixture::new("packaged cli");
+    let bin = f.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(f.0.join("target")).unwrap();
+    let binary = bin.join("gobble");
+    let shortcut = bin.join("gobble!");
+    fs::copy(env!("CARGO_BIN_EXE_gobble"), &binary).unwrap();
+    fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/gobble!"),
+        &shortcut,
+    )
+    .unwrap();
+    let scan = run_in_terminal(&f, 96, &["caches"], &binary);
+    assert!(scan.contains("gobble!  Review and confirm"));
+    let review = run_in_terminal(&f, 96, &[], &shortcut);
+    assert!(review.contains("[y/N]") && review.contains("Cancelled"));
+    assert!(f.0.join("target").is_dir());
 }
