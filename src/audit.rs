@@ -1,3 +1,4 @@
+use crate::command::ReadCommand;
 mod disk;
 mod terminal;
 
@@ -64,6 +65,8 @@ pub struct Report {
     trees: Vec<Tree>,
     directories: Vec<Size>,
     warnings: Vec<String>,
+    #[serde(skip)]
+    skips: std::collections::BTreeMap<&'static str, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
 }
@@ -81,8 +84,11 @@ impl Report {
         self.directories.iter().zip(checks)
     }
 
-    pub fn passed_paths(&self) -> Vec<&Path> {
-        self.directories.iter().map(|d| d.path.as_path()).collect()
+    pub fn passed_paths(&self) -> Vec<(&Path, u64)> {
+        self.directories
+            .iter()
+            .map(|d| (d.path.as_path(), d.bytes))
+            .collect()
     }
 
     pub fn preview_all(mut self, progress: &Progress) -> Result<Self> {
@@ -108,9 +114,12 @@ impl Report {
             let result = check.and_then(|_| clean::check_busy(&d.path, &files));
             match result {
                 Ok(()) => passed.push(d),
-                Err(error) => self
-                    .warnings
-                    .push(format!("Skipped {} · {error}", d.path.display())),
+                Err(error) => {
+                    let category = skip_reason(&error.to_string());
+                    *self.skips.entry(category).or_default() += 1;
+                    self.warnings
+                        .push(format!("Skipped {} · {error}", d.path.display()));
+                }
             }
         }
         self.action = Some(if total == 0 && self.warnings.is_empty() {
@@ -122,7 +131,7 @@ impl Report {
         } else {
             let bytes = passed.iter().map(|d| d.bytes).sum::<u64>();
             format!(
-                "Preview only. {} of {total} passed checks ({}). Nothing moved.",
+                "Preview only. {} of {total} passed checks ({}). Nothing moved. Space freed: 0 B.",
                 passed.len(),
                 indicatif::HumanBytes(bytes)
             )
@@ -187,8 +196,26 @@ impl Report {
             );
         }
     }
-    pub fn print_warnings(&self) {
-        for w in &self.warnings {
+    pub fn print_warnings(&self, compact: bool) {
+        // Batch skips are appended after discovery and measurement warnings.
+        let skipped: usize = if compact {
+            self.skips.values().sum()
+        } else {
+            0
+        };
+        if skipped > 0 {
+            let reasons = self
+                .skips
+                .iter()
+                .map(|(reason, count)| format!("{count} {reason}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            eprintln!(
+                "{}  {reasons}  (use -v for paths)",
+                console::style("Skipped").for_stderr().yellow()
+            );
+        }
+        for w in &self.warnings[..self.warnings.len() - skipped] {
             if io::stderr().is_terminal() {
                 eprintln!("Warning: {}", w.escape_debug());
             } else {
@@ -202,8 +229,12 @@ impl Report {
         Ok(())
     }
     fn size(path: &Path) -> Result<Size> {
-        let out = Command::new("du").args(["-skx"]).arg(path).output()?;
-        ensure!(out.status.success(), "Could not measure {}", path.display());
+        let out = Command::new("du").args(["-skx"]).arg(path).read_output()?;
+        if !out.status.success() {
+            let message = String::from_utf8_lossy(&out.stderr);
+            let reason = message.lines().next().unwrap_or("du failed");
+            anyhow::bail!("Could not measure {}: {reason}", path.display());
+        }
         let kb: u64 = std::str::from_utf8(&out.stdout)?
             .split_whitespace()
             .next()
@@ -230,9 +261,39 @@ impl Report {
     }
 }
 
-fn collect_output(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if path.is_dir() && path.canonicalize().as_deref().ok() == Some(&path) {
-        paths.push(path);
+fn skip_reason(reason: &str) -> &'static str {
+    if reason.starts_with("Protected entry:") {
+        "protected"
+    } else if reason.contains("Permission denied") || reason.contains("Operation not permitted") {
+        "permission denied"
+    } else if reason.contains("Timed out") {
+        "timed out"
+    } else if reason.starts_with("In use:") {
+        "in use"
+    } else {
+        "other checks failed"
+    }
+}
+
+#[test]
+fn skipped_reasons_keep_paths_out_of_the_summary() {
+    assert_eq!(skip_reason("Protected entry: /repo/.env"), "protected");
+    assert_eq!(skip_reason("In use: /repo/output"), "in use");
+    assert_eq!(
+        skip_reason("Permission denied (os error 13)"),
+        "permission denied"
+    );
+    assert_eq!(skip_reason("Timed out after 60s"), "timed out");
+    assert_eq!(skip_reason("Missing Cargo.toml"), "other checks failed");
+}
+
+fn collect_output(paths: &mut Vec<PathBuf>, path: PathBuf, warnings: &mut Vec<String>) {
+    match path.canonicalize() {
+        Ok(real) if real == path && real.is_dir() => paths.push(path),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            warnings.push(format!("Could not inspect {}: {error}", path.display()))
+        }
+        _ => {}
     }
 }
 
@@ -256,7 +317,7 @@ pub fn git(root: &Path) -> Command {
     cmd
 }
 fn read_git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = git(root).args(args).output()?;
+    let out = git(root).args(args).read_output()?;
     ensure!(
         out.status.success(),
         "Git failed in {}: {}",
@@ -396,7 +457,7 @@ pub fn scan(root: &Path, trees: bool, caches: bool, progress: &Progress) -> Resu
             }
             if caches && !t.prunable {
                 for (name, _) in OUTPUTS {
-                    collect_output(&mut paths, t.path.join(name));
+                    collect_output(&mut paths, t.path.join(name), &mut report.warnings);
                 }
             }
             if trees && i != 0 {
@@ -414,7 +475,7 @@ pub fn scan(root: &Path, trees: bool, caches: bool, progress: &Progress) -> Resu
 ///
 /// An absent namespace is a successful, empty result.
 pub fn scratch(progress: &Progress) -> Result<Report> {
-    let id = Command::new("id").arg("-u").output()?;
+    let id = Command::new("id").arg("-u").read_output()?;
     let uid: u32 = std::str::from_utf8(&id.stdout)?.trim().parse()?;
     let mut report = Report::default();
     let mut paths = Vec::new();
@@ -430,7 +491,11 @@ pub fn scratch(progress: &Progress) -> Result<Report> {
             continue;
         }
         for session in fs::read_dir(project.path())? {
-            collect_output(&mut paths, session?.path().join("scratchpad"));
+            collect_output(
+                &mut paths,
+                session?.path().join("scratchpad"),
+                &mut report.warnings,
+            );
         }
     }
     report.measure_all(&paths, progress);

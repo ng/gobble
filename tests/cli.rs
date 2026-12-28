@@ -489,3 +489,24 @@ fn failed_measurements_do_not_imply_cleanup_checks_ran() {
             .contains("Could not measure")
     );
 }
+
+#[test]
+fn denied_measurements_and_unresolvable_outputs_do_not_block_siblings() {
+    let f = Fixture::new("partial-measurement");
+    fs::create_dir(f.0.join("target")).unwrap();
+    fs::create_dir(f.0.join(".next")).unwrap();
+    symlink("node_modules", f.0.join("node_modules")).unwrap();
+    let out = f.with_tool(
+        "du",
+        r#"case "$2" in */target) echo "Permission denied" >&2; exit 1;; *) echo 12;; esac"#,
+        &["caches", "--json"],
+    );
+    assert!(out.status.success());
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["directories"].as_array().unwrap().len(), 1);
+    assert_eq!(r["directories"][0]["bytes"], 12 * 1024);
+    let warnings = r["warnings"].to_string();
+    for part in ["Permission denied", "target", "node_modules"] {
+        assert!(warnings.contains(part), "{warnings}");
+    }
+}

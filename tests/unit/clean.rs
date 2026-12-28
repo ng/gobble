@@ -89,6 +89,6 @@ fn batch_rechecks_each_approved_path_and_skips_newly_protected_files() {
     assert!(f.0.join("target.moved").is_dir());
     assert!(next.join(".env").exists());
     fs::remove_file(next.join(".env")).unwrap();
-    apply_batch(&[&next], &tool).unwrap();
+    crate::confirm_batch("yes", &[(&next, 0)], &tool).unwrap();
     assert!(f.0.join(".next.moved").is_dir());
 }

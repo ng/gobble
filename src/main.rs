@@ -17,6 +17,7 @@
 
 mod audit;
 mod clean;
+mod command;
 mod progress;
 
 use anyhow::Result;
@@ -126,9 +127,10 @@ fn main() -> Result<()> {
         if !cli.quiet {
             report.print(&action, &cli.root, progress);
         }
-        if !matches!(action, Action::All { apply: true }) {
-            report.print_warnings();
-        } else {
+        if cli.quiet || !io::stdout().is_terminal() || !matches!(action, Action::All { .. }) {
+            report.print_warnings(false);
+        }
+        if matches!(action, Action::All { apply: true }) {
             let paths = report.passed_paths();
             if !paths.is_empty() {
                 anyhow::ensure!(
@@ -143,14 +145,23 @@ fn main() -> Result<()> {
                 io::stdout().flush()?;
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
-                if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                    println!("{}  Moving confirmed folders to Trash", Mode::Write.label());
-                    clean::apply_batch(&paths, std::path::Path::new("/usr/bin/trash"))?;
-                } else {
-                    println!("Cancelled. Nothing moved.");
-                }
+                confirm_batch(&answer, &paths, std::path::Path::new("/usr/bin/trash"))?;
             }
         }
+    }
+    Ok(())
+}
+
+fn confirm_batch(
+    answer: &str,
+    paths: &[(&std::path::Path, u64)],
+    trash: &std::path::Path,
+) -> Result<()> {
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        println!("{}  Moving confirmed folders to Trash", Mode::Write.label());
+        clean::apply_batch(paths, trash)?;
+    } else {
+        println!("Cancelled. Nothing moved.");
     }
     Ok(())
 }

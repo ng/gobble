@@ -69,12 +69,16 @@ fn scan_shows_progress_and_separates_skipped_paths() {
 #[test]
 fn interactive_cleanup_lists_paths_then_defaults_to_cancel() {
     let f = Fixture::new("prompt");
+    let empty = terminal(&f, 80, &["all", "--apply"]);
+    assert!(!empty.contains("[y/N]"));
     fs::create_dir(f.0.join("target")).unwrap();
     f.write("target/data", "keep");
     let preview = terminal(&f, 100, &["clean", "./target"]);
     assert!(preview.contains("Preview only") && preview.contains("--apply"));
+    fs::create_dir(f.0.join(".build")).unwrap();
     let all = terminal(&f, 100, &["all", "--root", f.0.to_str().unwrap()]);
     assert!(all.contains("Passed cleanup checks") && all.contains("--root="));
+    assert!(all.contains("use -v for paths") && all.contains("Space freed: 0 B"));
     let batch = terminal(&f, 100, &["all", "--apply"]);
     let (before, after) = batch.split_once("[y/N]").unwrap();
     assert!(before.contains("Move to Trash if you confirm") && before.contains("WRITE"));

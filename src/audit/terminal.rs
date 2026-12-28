@@ -72,9 +72,11 @@ impl Report {
                 }
             }
         }
+        let compact = !matches!(progress, Progress::Log(_))
+            && std::io::IsTerminal::is_terminal(&std::io::stderr());
         drop(progress);
-        if matches!(action, Action::All { apply: true }) {
-            self.print_warnings();
+        if matches!(action, Action::All { .. }) {
+            self.print_warnings(compact);
         }
         let total = self.directories.iter().map(|d| d.bytes).sum::<u64>();
         let title = style("Gobble").bold().cyan();
@@ -82,7 +84,7 @@ impl Report {
         let mut metrics = Vec::new();
         let label = match action {
             Action::Scan | Action::Caches => Some("Build folders"),
-            Action::All { .. } => Some("Passed checks"),
+            Action::All { .. } => Some("Eligible for Trash"),
             Action::Scratch => Some("Scratchpads"),
             Action::Clean { apply: true, .. } => Some("Moved to Trash"),
             Action::Clean { apply: false, .. } => Some("Selected folder"),

@@ -1,5 +1,6 @@
 use crate::Progress;
 use crate::audit::{OUTPUTS, Report, git};
+use crate::command::ReadCommand;
 use anyhow::{Context, Result, bail, ensure};
 use console::style;
 use std::{
@@ -10,7 +11,9 @@ use std::{
 };
 
 fn check_contents(dir: &Path, dev: u64) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(dir)
+        .map_err(|error| anyhow::anyhow!("Cannot inspect {}: {error}", dir.display()))?
+    {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_lowercase();
         ensure!(
@@ -75,14 +78,14 @@ pub fn check_project(absolute: &Path) -> Result<&Path> {
     }
     let files = git(project)
         .args(["ls-files", "-z", "--", suffix])
-        .output()?;
+        .read_output()?;
     ensure!(
         files.status.success() && files.stdout.is_empty(),
         "Cannot establish that the directory is untracked"
     );
     let ignored = git(project)
         .args(["check-ignore", "-q", "--", suffix])
-        .output()?;
+        .read_output()?;
     ensure!(
         ignored.status.success(),
         "Git does not ignore this directory"
@@ -99,11 +102,11 @@ fn validate_filesystem(output: &Path, project_device: u64) -> Result<()> {
 }
 
 pub fn open_files() -> Result<Vec<u8>> {
-    let uid = Command::new("id").arg("-u").output()?;
+    let uid = Command::new("id").arg("-u").read_output()?;
     let uid = std::str::from_utf8(&uid.stdout)?.trim().parse::<u32>()?;
     let out = Command::new("lsof")
         .args(["-nP", "-u", &uid.to_string(), "-F0n"])
-        .output()?;
+        .read_output()?;
     ensure!(
         out.status.success() && out.stderr.is_empty() && !out.stdout.is_empty(),
         "Cannot check open files with lsof"
@@ -136,14 +139,16 @@ pub fn run(input: &Path, apply: bool, progress: &Progress) -> Result<Report> {
 }
 
 // Only revisit the exact absolute paths displayed in the confirmed preview.
-pub fn apply_batch(paths: &[&Path], trash: &Path) -> Result<()> {
+pub fn apply_batch(paths: &[(&Path, u64)], trash: &Path) -> Result<()> {
     let mut moved = 0;
-    for path in paths {
+    let mut bytes = 0;
+    for &(path, size) in paths {
         let name = path.to_string_lossy().escape_debug().to_string();
         println!("{}      {name}", style("Rechecking").blue().bright());
         match move_checked(path, path, trash, &Progress::Hidden) {
             Ok(()) => {
                 moved += 1;
+                bytes += size;
                 println!("{}  {name}", style("Moved to Trash").green());
             }
             Err(error) => eprintln!(
@@ -153,7 +158,12 @@ pub fn apply_batch(paths: &[&Path], trash: &Path) -> Result<()> {
             ),
         }
     }
-    let summary = style(format!("Moved {moved} of {} to Trash.", paths.len())).bold();
+    let summary = style(format!(
+        "Moved {moved} of {} to Trash · {} measured before cleanup.",
+        paths.len(),
+        indicatif::HumanBytes(bytes)
+    ))
+    .bold();
     println!(
         "{}",
         if moved == paths.len() {
@@ -162,6 +172,9 @@ pub fn apply_batch(paths: &[&Path], trash: &Path) -> Result<()> {
             summary.red()
         }
     );
+    if moved > 0 {
+        println!("Files in Trash still use disk space until permanently deleted.");
+    }
     ensure!(moved == paths.len(), "Some directories could not be moved");
     Ok(())
 }

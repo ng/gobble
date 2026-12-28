@@ -217,10 +217,7 @@ impl Progress {
     }
 
     pub fn show(&self, operation: &str, path: &Path) {
-        if matches!(self, Self::Hidden) {
-            return;
-        }
-        let path_text = path.to_string_lossy().escape_debug().to_string();
+        let path_text = || path.to_string_lossy().escape_debug().to_string();
         match self {
             Self::Live(bar, activity) => {
                 *activity.lock().unwrap() = Activity {
@@ -231,11 +228,12 @@ impl Progress {
                 bar.tick();
             }
             Self::Log(mode) if io::stderr().is_terminal() => eprintln!(
-                "  {} {}  {path_text}",
+                "  {} {}  {}",
                 mode.label().for_stderr(),
-                console::style(operation).for_stderr().bold()
+                console::style(operation).for_stderr().bold(),
+                path_text()
             ),
-            Self::Log(_) => eprintln!("{operation}  {path_text}"),
+            Self::Log(_) => eprintln!("{operation}  {}", path_text()),
             Self::Hidden => {}
         }
     }

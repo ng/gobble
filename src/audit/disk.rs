@@ -1,3 +1,4 @@
+use crate::command::ReadCommand;
 use serde::Serialize;
 use std::{path::Path, process::Command};
 
@@ -13,7 +14,7 @@ impl Disk {
             .arg("-Pk")
             .arg(root)
             .env("LC_ALL", "C")
-            .output()
+            .read_output()
             .ok()?;
         if !output.status.success() {
             return None;
