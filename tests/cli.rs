@@ -4,47 +4,9 @@ use std::{
     path::PathBuf,
     process::{Command, Output},
 };
-struct Fixture(PathBuf);
+mod common;
+use common::Fixture;
 impl Fixture {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("gobble test {} {name}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let f = Self(dir);
-        f.git(&["init", "-b", "main"]);
-        f.write("Cargo.toml", "");
-        f.write(".gitignore", "/target/\n");
-        f.git(&["add", "."]);
-        f.git(&["commit", "-m", "fixture"]);
-        f
-    }
-    fn write(&self, p: &str, data: &str) {
-        fs::write(self.0.join(p), data).unwrap()
-    }
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .current_dir(&self.0)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.org",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_gobble"))
             .current_dir(&self.0)
@@ -62,12 +24,6 @@ impl Fixture {
         serde_json::from_slice(&out.stdout).unwrap()
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap()
-    }
-}
-
 #[test]
 fn linked_checkouts() {
     let f = Fixture::new("linked");
@@ -161,4 +117,210 @@ fn cleanup_requires_project_marker_and_ignore_rule() {
     assert!(preview.status.success(), "{preview:?}");
     assert!(String::from_utf8_lossy(&preview.stdout).contains("Preview only"));
     assert!(f.0.join(".terraform/providers").exists());
+}
+
+// Scope command doubles to one child. Parallel tests keep the real PATH.
+impl Fixture {
+    fn with_tool(&self, name: &str, body: &str, args: &[&str]) -> Output {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.0.join(".tools");
+        fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join(name);
+        fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
+        Command::new(env!("CARGO_BIN_EXE_gobble"))
+            .current_dir(&self.0)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn workspace_discovery_deduplicates_siblings_and_skips_hidden_projects() {
+    let f = Fixture::new("discovery");
+    f.git(&["worktree", "add", "--detach", "workspace/a"]);
+    f.git(&["worktree", "add", "-b", "topic", "workspace/b"]);
+    f.write("workspace/b/notes", "work in progress");
+    f.git(&["worktree", "add", "--detach", "workspace/c"]);
+    f.git(&["worktree", "lock", "workspace/c"]);
+    f.git(&["worktree", "add", "--detach", "workspace/d"]);
+    fs::remove_dir_all(f.0.join("workspace/d")).unwrap();
+    for dir in [".hidden", "node_modules", "one/two/three/deeper"] {
+        let p = f.0.join("workspace").join(dir);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join(".git"), "broken").unwrap();
+    }
+    symlink("a", f.0.join("workspace/link")).unwrap();
+    let out = f.run(&["--root", "workspace"]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "clean  detached",
+        "changed  topic",
+        "locked  detached",
+        "stale registration",
+        "in main",
+        "4 linked worktrees",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn unreadable_checkout_and_invalid_repository_are_warnings() {
+    let f = Fixture::new("broken");
+    f.git(&["worktree", "add", "--detach", "workspace/good"]);
+    f.git(&["worktree", "add", "--detach", "workspace/broken"]);
+    f.write("workspace/broken/.git", "gitdir: missing");
+    let out = f.run(&["trees", "--root", "workspace"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("unknown  detached"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Warning: Git failed"));
+    let r = f.report(&["trees", "--root", "workspace", "--json"]);
+    assert_eq!(r["warnings"].as_array().unwrap().len(), 2);
+    assert_eq!(r["trees"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn measurement_errors_are_visible_and_do_not_fabricate_sizes() {
+    let f = Fixture::new("sizes");
+    fs::create_dir(f.0.join("target")).unwrap();
+    for response in ["exit 1", "echo nonsense", "exit 0"] {
+        let out = f.with_tool("du", response, &["caches", "--json"]);
+        assert!(out.status.success());
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["directories"].as_array().unwrap().len(), 0);
+        assert_eq!(r["warnings"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn unsafe_targets_and_failed_process_checks_cannot_apply() {
+    let f = Fixture::new("guard");
+    f.write("target", "file");
+    let reject = |path: &str, reason: &str| {
+        let out = f.run(&["clean", path, "--apply"]);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    };
+    reject("target", "real build directory");
+    fs::remove_file(f.0.join("target")).unwrap();
+    fs::create_dir_all(f.0.join("target/deep")).unwrap();
+    fs::create_dir_all(f.0.join("sub/target")).unwrap();
+    reject("sub/target", "Git checkout root");
+    f.write("target/deep/secret.pem", "keep");
+    reject("target", "Protected entry");
+    fs::remove_file(f.0.join("target/deep/secret.pem")).unwrap();
+    f.write("target/deep/data", "keep");
+    f.git(&["add", "-f", "target/deep/data"]);
+    reject("target", "untracked");
+    f.git(&["reset", "--", "target/deep/data"]);
+    for response in ["exit 1", "exit 0", "echo warning >&2; echo partial"] {
+        let out = f.with_tool("lsof", response, &["clean", "target", "--apply"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Cannot check open files"));
+        assert!(f.0.join("target/deep/data").exists());
+    }
+}
+
+#[test]
+fn scratch_scans_only_the_selected_users_session_folders() {
+    // Claim a fresh high-numbered temporary namespace, never the real user's.
+    let f = Fixture::new("scratch");
+    let uid = 4_000_000_000_u32 + std::process::id();
+    let root = PathBuf::from(format!("/tmp/claude-{uid}"));
+    fs::create_dir(&root).unwrap();
+    let sandbox = Fixture(root);
+    let scan = || {
+        let out = f.with_tool("id", &format!("echo {uid}"), &["scratch", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    sandbox.write("ignored", "file");
+    fs::create_dir_all(sandbox.0.join("s/123/scratchpad")).unwrap();
+    fs::create_dir_all(sandbox.0.join("s/456/other")).unwrap();
+    sandbox.write("s/123/scratchpad/notes", "test");
+    symlink("123", sandbox.0.join("s/linked")).unwrap();
+    let r = scan();
+    assert_eq!(r["directories"].as_array().unwrap().len(), 1);
+    assert!(
+        r["directories"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("s/123/scratchpad")
+    );
+    drop(sandbox);
+    assert!(scan()["directories"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn invalid_scan_root_fails_instead_of_returning_an_empty_report() {
+    let f = Fixture::new("no-root");
+    let out = f.run(&["scan", "--root", "does-not-exist", "--json"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(!out.stderr.is_empty());
+}
+
+#[test]
+fn nested_checkout_blocks_cleanup_even_when_the_parent_is_ignored() {
+    let f = Fixture::new("nested");
+    fs::create_dir_all(f.0.join("target/package")).unwrap();
+    f.write("target/package/.git", "gitdir: elsewhere");
+    let out = f.run(&["clean", "target", "--apply"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Protected entry"));
+    assert!(f.0.join("target/package/.git").exists());
+}
+
+#[test]
+fn duplicate_registrations_are_only_counted_once() {
+    let f = Fixture::new("duplicates");
+    f.git(&["worktree", "add", "--detach", "checkout"]);
+    let meta = f.0.join(".git/worktrees");
+    fs::create_dir(meta.join("duplicate")).unwrap();
+    for name in ["HEAD", "gitdir", "commondir"] {
+        fs::copy(
+            meta.join("checkout").join(name),
+            meta.join("duplicate").join(name),
+        )
+        .unwrap();
+    }
+    fs::create_dir(f.0.join("checkout/target")).unwrap();
+    let r = f.report(&["scan", "--json"]);
+    assert_eq!(r["trees"].as_array().unwrap().len(), 1);
+    assert_eq!(r["directories"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn missing_commit_does_not_look_merged() {
+    let f = Fixture::new("refs");
+    f.git(&["worktree", "add", "--detach", "checkout"]);
+    f.git(&["-C", "checkout", "switch", "--orphan", "unborn"]);
+    let report = f.report(&["trees", "--json"]);
+    let tree = &report["trees"][0];
+    assert_eq!(tree["branch"], "unborn");
+    assert!(tree["contained_in"].is_null());
+    assert!(report["warnings"].as_array().unwrap().len() == 1);
+}
+
+#[test]
+fn build_outputs_are_sorted_largest_first_and_skip_symlinks() {
+    let f = Fixture::new("size-order");
+    fs::create_dir(f.0.join("target")).unwrap();
+    fs::create_dir(f.0.join(".build")).unwrap();
+    f.write(".build/example", &"x".repeat(64 * 1024));
+    symlink(".build", f.0.join("node_modules")).unwrap();
+    let r = f.report(&["caches", "--json"]);
+    let dirs = r["directories"].as_array().unwrap();
+    assert_eq!(dirs.len(), 2);
+    assert!(dirs[0]["path"].as_str().unwrap().ends_with("/.build"));
+    assert!(dirs[0]["bytes"].as_u64() > dirs[1]["bytes"].as_u64());
 }

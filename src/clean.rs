@@ -63,19 +63,19 @@ fn validate(input: &Path) -> Result<PathBuf> {
     } else {
         ensure!(project.join(marker).is_file(), "Missing {marker}");
     }
-    let ignored = git(project)
-        .args(["check-ignore", "-q", "--", suffix])
-        .output()?;
-    ensure!(
-        ignored.status.success(),
-        "Git does not ignore this directory"
-    );
     let files = git(project)
         .args(["ls-files", "-z", "--", suffix])
         .output()?;
     ensure!(
         files.status.success() && files.stdout.is_empty(),
         "Cannot establish that the directory is untracked"
+    );
+    let ignored = git(project)
+        .args(["check-ignore", "-q", "--", suffix])
+        .output()?;
+    ensure!(
+        ignored.status.success(),
+        "Git does not ignore this directory"
     );
     let dev = project.metadata()?.dev();
     ensure!(
@@ -116,17 +116,21 @@ fn check_busy(path: &Path) -> Result<()> {
 ///
 /// Returns an error if a safety check fails or Trash does not move the path.
 pub fn run(input: &Path, apply: bool) -> Result<Report> {
+    run_with_trash(input, apply, Path::new("/usr/bin/trash"))
+}
+
+fn run_with_trash(input: &Path, apply: bool, trash: &Path) -> Result<Report> {
     let path = validate(input)?;
     let mut report = Report::default();
     report.measure(&path)?;
     check_busy(&path)?;
     if apply {
         ensure!(
-            cfg!(target_os = "macos") && Path::new("/usr/bin/trash").is_file(),
+            cfg!(target_os = "macos") && trash.is_file(),
             "Apply requires macOS with /usr/bin/trash"
         );
         ensure!(validate(input)? == path, "Path changed since preview");
-        let status = Command::new("/usr/bin/trash").arg(&path).output()?;
+        let status = Command::new(trash).arg(&path).output()?;
         ensure!(
             status.status.success() && !path.try_exists()?,
             "Trash failed: {}",
@@ -139,3 +143,7 @@ pub fn run(input: &Path, apply: bool) -> Result<Report> {
     }
     Ok(report)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/clean.rs"]
+mod tests;
