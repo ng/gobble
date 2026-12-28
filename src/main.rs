@@ -18,6 +18,7 @@
 mod audit;
 mod clean;
 mod command;
+mod history;
 mod progress;
 
 use anyhow::Result;
@@ -60,7 +61,7 @@ struct Cli {
     verbose: bool,
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Action {
     /// List linked worktrees and measure build outputs (default)
     Scan,
@@ -76,6 +77,8 @@ enum Action {
     },
     /// Inspect Claude scratchpads for the current user
     Scratch,
+    /// Measure a directory and explain project support without offering cleanup
+    Inspect { path: PathBuf },
     /// Preview one explicit build directory. Independent of --root
     Clean {
         path: PathBuf,
@@ -85,9 +88,30 @@ enum Action {
     },
 }
 
+impl Action {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::Trees => "trees",
+            Self::Caches => "caches",
+            Self::All { .. } => "all",
+            Self::Scratch => "scratch",
+            Self::Inspect { .. } => "inspect",
+            Self::Clean { .. } => "clean",
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let progress = Progress::new(&cli);
+    let mut snapshot = None;
+    let result = run(&cli, &mut snapshot);
+    history::record(&cli, snapshot.as_ref(), &result);
+    result
+}
+
+fn run(cli: &Cli, snapshot: &mut Option<audit::Report>) -> Result<()> {
+    let progress = Progress::new(cli);
     let action = if let Some(number) = cli.number {
         anyhow::ensure!(
             cli.action.is_none(),
@@ -97,9 +121,10 @@ fn main() -> Result<()> {
         let path = scan.preview_path(number, &progress)?;
         Action::Clean { path, apply: false }
     } else {
-        cli.action.unwrap_or(Action::Scan)
+        cli.action.clone().unwrap_or(Action::Scan)
     };
-    let report = match &action {
+    let report = snapshot.insert(match &action {
+        Action::Inspect { path } => audit::inspect_output(path, &progress),
         Action::Clean { path, apply } => clean::run(path, *apply, &progress),
         Action::All { apply } => {
             if *apply {
@@ -120,9 +145,9 @@ fn main() -> Result<()> {
             !matches!(action, Action::Trees),
             &progress,
         ),
-    }?;
+    }?);
     if cli.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(report)?);
     } else {
         if !cli.quiet {
             report.print(&action, &cli.root, progress);
