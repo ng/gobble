@@ -1,5 +1,10 @@
 name: Homebrew
 on:
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: true
   workflow_dispatch:
   push:
     branches: [main]
@@ -15,17 +20,18 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     env:
+      REVISION: ${{ inputs.revision || github.sha }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
     steps:
       - name: Tap the public repository at the tested revision
         run: |
           brew tap ng/gobble https://github.com/ng/gobble
-          git -C "$(brew --repository ng/gobble)" checkout --detach "$GITHUB_SHA"
+          git -C "$(brew --repository ng/gobble)" checkout --detach "$REVISION"
           if brew help trust >/dev/null 2>&1; then
             brew trust --formula ng/gobble/gobble
           fi
-      - name: Install from the published source archive
+      - name: Install from the public formula
         run: brew install ng/gobble/gobble
       - name: Exercise the installed CLI
         run: |

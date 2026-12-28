@@ -64,3 +64,30 @@ jobs:
           files: ./lcov.info
           disable_search: true
           fail_ci_if_error: true
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [check, coverage]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+
+  release-pr:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [check, coverage, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
+        with:
+          command: release-pr
+          version: "0.5.1"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

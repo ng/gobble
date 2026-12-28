@@ -1,0 +1,5 @@
+[workspace]
+git_only = true
+features_always_increment_minor = true
+changelog_update = true
+release_commits = '^(feat|fix|perf)(\([^)]+\))?!?:|^[a-z]+(\([^)]+\))?!:|(?m:^BREAKING[ -]CHANGE:)'

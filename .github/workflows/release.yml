@@ -1,0 +1,150 @@
+name: Release
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gobble-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag=v$version
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            commit=$(git rev-list -1 "$tag")
+            git merge-base --is-ancestor "$commit" HEAD
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            commit=$(git rev-parse HEAD)
+            latest=$(git tag --list 'v[0-9]*' --sort=-version:refname | head -1)
+            [[ $(printf '%s\n' "$latest" "$tag" | sort -V | tail -1) == "$tag" ]]
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Build and exercise native binary
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rustup update stable
+          rustup default stable
+          cargo build --locked --release --target "$TARGET"
+          cd "target/$TARGET/release"
+          [[ $(./gobble --version) == "gobble ${TAG#v}" ]]
+          ./gobble scan --json --root "$(mktemp -d)" | python3 -c 'import json,sys; assert json.load(sys.stdin)["warnings"] == []'
+          tar -czf "$GITHUB_WORKSPACE/gobble-$TAG-$TARGET.tar.gz" gobble
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: gobble-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
+      - name: Publish all three archives together
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          archives=(gobble-"$TAG"-{aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu}.tar.gz)
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$TAG" --target "$COMMIT" --title "Gobble $TAG" --generate-notes "${archives[@]}" SHA256SUMS
+
+  formula:
+    needs: [plan, publish]
+    if: always() && needs.plan.result == 'success' && (needs.publish.result == 'success' || needs.plan.outputs.build == 'false')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - name: Update Homebrew from published checksums
+        id: update
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -p SHA256SUMS
+          python3 scripts/update_formula.py "$TAG"
+          if ! git diff --quiet -- Formula/gobble.rb; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Formula/gobble.rb
+            git commit -m "chore: update Homebrew formula for $TAG"
+            git push origin HEAD:main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  smoke:
+    needs: formula
+    if: always() && needs.formula.outputs.changed == 'true'
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      revision: main
