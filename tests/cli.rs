@@ -470,3 +470,22 @@ fn empty_batch_omits_stats_and_distinguishes_skipped_folders() {
             .contains("Protected entry")
     );
 }
+
+#[test]
+fn failed_measurements_do_not_imply_cleanup_checks_ran() {
+    let f = Fixture::new("unmeasured");
+    fs::create_dir(f.0.join("target")).unwrap();
+    let out = f.with_tool("du", "exit 1", &["all", "--json"]);
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["action"],
+        "No build folders were measured. Check the warnings."
+    );
+    assert!(
+        report["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("Could not measure")
+    );
+}

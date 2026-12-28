@@ -293,6 +293,7 @@ fn one_hippo_keeps_the_oldest_active_path_visible() {
     let narrow = a.draw(Mode::ReadOnly, Duration::ZERO, 20, 2);
     assert!(!narrow.contains('🦛'));
     assert!(narrow.ends_with("docs/.next"));
+    assert_eq!(path_tail("project/target", 0), "");
     assert_eq!(
         path_tail("very/long/project/node_modules", 14),
         "…/node_modules"

@@ -49,6 +49,14 @@ fn apply_requires_a_working_trash_utility_and_confirms_the_move() {
     }
     f.write("trash", "#!/bin/sh\n/bin/mv \"$1\" \"$1.moved\"\n");
     let report = run_with_trash(&path, true, &tool, &Progress::Hidden).unwrap();
+    report.print_terminal(
+        &crate::Action::Clean {
+            path: path.clone(),
+            apply: true,
+        },
+        &f.0,
+        Progress::Hidden,
+    );
     assert!(report.action.unwrap().starts_with("Moved to Trash"));
     assert!(!path.exists());
     assert_eq!(
@@ -80,4 +88,7 @@ fn batch_rechecks_each_approved_path_and_skips_newly_protected_files() {
     assert!(apply_batch(&preview.passed_paths(), &tool).is_err());
     assert!(f.0.join("target.moved").is_dir());
     assert!(next.join(".env").exists());
+    fs::remove_file(next.join(".env")).unwrap();
+    apply_batch(&[&next], &tool).unwrap();
+    assert!(f.0.join(".next.moved").is_dir());
 }

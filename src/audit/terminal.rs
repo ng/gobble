@@ -57,7 +57,7 @@ fn display_path(path: &Path, cwd: Option<&Path>) -> std::path::PathBuf {
 }
 
 impl Report {
-    pub(super) fn print_terminal(&self, action: &Action, root: &Path, progress: Progress) {
+    pub(crate) fn print_terminal(&self, action: &Action, root: &Path, progress: Progress) {
         let cwd = std::env::current_dir().ok();
         let relative = |path: &Path| display_path(path, cwd.as_deref());
         let scan = matches!(action, Action::Scan | Action::Caches);
@@ -233,6 +233,9 @@ impl Report {
             Action::Scratch => {
                 println!("  Scratchpads can contain active work. Gobble leaves them alone.")
             }
+            _ if self.directories.is_empty() && !self.warnings.is_empty() => {
+                println!("  No build folders were measured. Check the warnings.");
+            }
             _ if self.directories.is_empty() => {
                 println!("  No build folders found.")
             }
@@ -303,4 +306,28 @@ fn displayed_paths_are_relative_only_inside_the_current_directory() {
     ] {
         assert_eq!(display_path(Path::new(input), cwd).as_os_str(), expected);
     }
+}
+
+#[test]
+fn home_paths_are_abbreviated_only_for_display() {
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(location(&home.join("project/target")), "~/project/target");
+    assert_eq!(
+        shell_path(Path::new("project/target")).unwrap(),
+        "project/target"
+    );
+}
+
+#[test]
+fn scratch_reports_handle_empty_and_populated_namespaces() {
+    let mut report = Report::default();
+    let render =
+        |report: &Report| report.print_terminal(&Action::Scratch, Path::new("."), Progress::Hidden);
+    render(&report);
+    report.directories.push(super::Size {
+        path: "/tmp/test/scratchpad".into(),
+        bytes: 1024,
+    });
+    render(&report);
+    assert!(report.action.is_none());
 }

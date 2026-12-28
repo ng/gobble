@@ -42,3 +42,11 @@ fn reads_volume_capacity_and_available_blocks_independently() {
     assert_eq!(disk.available_bytes, 358400);
     assert!(Disk::parse("header\nmissing data").is_none());
 }
+
+#[test]
+fn missing_volume_has_no_capacity_estimate() {
+    assert!(
+        Disk::at(&std::env::temp_dir().join(format!("gobble-missing-{}", std::process::id())))
+            .is_none()
+    );
+}

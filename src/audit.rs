@@ -115,6 +115,8 @@ impl Report {
         }
         self.action = Some(if total == 0 && self.warnings.is_empty() {
             "No build folders found.".into()
+        } else if total == 0 {
+            "No build folders were measured. Check the warnings.".into()
         } else if passed.is_empty() {
             "No build folders passed cleanup checks.".into()
         } else {
