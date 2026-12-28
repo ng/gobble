@@ -4,6 +4,19 @@ mod common;
 use common::Fixture;
 
 #[test]
+fn output_on_another_device_is_rejected_before_traversal() {
+    let f = Fixture::new("root-mount");
+    let output = f.0.join("target");
+    fs::create_dir(&output).unwrap();
+    f.write("target/.env", "keep");
+    // Simulate a mount boundary without mounting a disk on the developer's Mac.
+    let other_device = output.metadata().unwrap().dev().wrapping_add(1);
+    let error = validate_filesystem(&output, other_device).unwrap_err();
+    assert_eq!(error.to_string(), "Refusing a mounted directory");
+    assert!(output.join(".env").exists());
+}
+
+#[test]
 fn nested_mount_is_rejected() {
     let f = Fixture::new("mount");
     let dir = f.0.join("target");

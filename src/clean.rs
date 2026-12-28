@@ -77,13 +77,16 @@ fn validate(input: &Path) -> Result<PathBuf> {
         ignored.status.success(),
         "Git does not ignore this directory"
     );
-    let dev = project.metadata()?.dev();
+    validate_filesystem(&absolute, project.metadata()?.dev())?;
+    Ok(absolute)
+}
+
+fn validate_filesystem(output: &Path, project_device: u64) -> Result<()> {
     ensure!(
-        absolute.metadata()?.dev() == dev,
+        output.metadata()?.dev() == project_device,
         "Refusing a mounted directory"
     );
-    check_contents(&absolute, dev)?;
-    Ok(absolute)
+    check_contents(output, project_device)
 }
 
 fn check_busy(path: &Path) -> Result<()> {
