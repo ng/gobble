@@ -297,6 +297,19 @@ fn collect_output(paths: &mut Vec<PathBuf>, path: PathBuf, warnings: &mut Vec<St
     }
 }
 
+pub fn inspect_output(input: &Path, progress: &Progress) -> Result<Report> {
+    ensure!(!input.is_symlink(), "Refusing a directory symlink");
+    let path = input.canonicalize()?;
+    ensure!(path.is_dir(), "Expected a directory");
+    let mut report = Report::default();
+    report.measure(&path, progress)?;
+    report.action = Some(match clean::check_project(&path) {
+        Ok(_) => "Project checks passed. Run gobble clean on this path for a full preview.".into(),
+        Err(error) => format!("Cleanup unavailable for {} · {error}", path.display()),
+    });
+    Ok(report)
+}
+
 pub fn git(root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["--no-optional-locks", "-C"]).arg(root);

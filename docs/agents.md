@@ -20,6 +20,8 @@ finish. Run `gobble all --json` once from the repository root.
   total as an estimate. Flag paths outside the checkout separately.
 - Include `disk.available_bytes` and `disk.total_bytes` when present.
 - Summarize `warnings`. If the command fails, say which check failed.
+- For missed build outputs, run `gobble inspect PATH --json` on each known
+  directory. Report these sizes separately to avoid double counting.
 - Keep outputs needed for ongoing work. Ask before moving files.
   Never pipe approval into Gobble or run unattended batch cleanup.
 ```

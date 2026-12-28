@@ -9,6 +9,7 @@ use common::Fixture;
 impl Fixture {
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_gobble"))
+            .env("GOBBLE_LOG", "0")
             .current_dir(&self.0)
             .args(args)
             .output()
@@ -132,6 +133,7 @@ impl Fixture {
         let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
         Command::new(env!("CARGO_BIN_EXE_gobble"))
             .current_dir(&self.0)
+            .env("GOBBLE_LOG", "0")
             .env("PATH", std::env::join_paths(paths).unwrap())
             .args(args)
             .output()
@@ -509,4 +511,77 @@ fn denied_measurements_and_unresolvable_outputs_do_not_block_siblings() {
     for part in ["Permission denied", "target", "node_modules"] {
         assert!(warnings.contains(part), "{warnings}");
     }
+}
+
+#[test]
+fn local_history_records_missed_outputs_and_rejections() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("history");
+    let run = |args: &[&str], enabled: bool| {
+        Command::new(env!("CARGO_BIN_EXE_gobble"))
+            .current_dir(&f.0)
+            .env("HOME", &f.0)
+            .env_remove("XDG_STATE_HOME")
+            .env("GOBBLE_LOG", if enabled { "1" } else { "0" })
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let log =
+        f.0.join(if cfg!(target_os = "macos") {
+            "Library/Logs/Gobble"
+        } else {
+            ".local/state/gobble"
+        })
+        .join("history.jsonl");
+    fs::create_dir_all(f.0.join(".build/simulator")).unwrap();
+    f.write(".build/simulator/object", "private contents");
+    let args = ["inspect", ".build/simulator", "--json"];
+    let off = run(&args, false);
+    assert!(!log.exists());
+    let out = run(&args, true);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, off.stdout);
+    assert!(out.stderr.is_empty());
+    assert!(!run(&["clean", ".build/simulator"], true).status.success());
+    assert!(run(&["all", "--json"], true).status.success());
+    let history = fs::read_to_string(&log).unwrap();
+    assert!(!history.contains("private contents"));
+    assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let entries: Vec<serde_json::Value> = history
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0]["report"],
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    );
+    assert!(
+        entries[0]["report"]["action"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported output")
+    );
+    assert!(
+        entries[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported output")
+    );
+    assert!(
+        entries[2]["report"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("Missing Package.swift")
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&log)
+        .unwrap()
+        .set_len(4194304)
+        .unwrap();
+    assert!(run(&args, true).status.success());
+    assert!(log.with_file_name("history.previous.jsonl").exists());
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 1);
 }

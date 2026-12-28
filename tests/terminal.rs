@@ -20,6 +20,7 @@ fn run_in_terminal(f: &Fixture, width: u16, args: &[&str], binary: &std::path::P
         .arg(binary)
         .arg(width.to_string())
         .args(args)
+        .env("GOBBLE_LOG", "0")
         .env("TERM", "xterm-256color")
         .env("NO_COLOR", "1")
         .env_remove("CLICOLOR_FORCE")

@@ -99,6 +99,20 @@ Green **READ ONLY** marks scans and previews. Red **WRITE** marks a Trash confir
 | `-q`, `--quiet`, `--silent` | Hide progress and the text report. Keep warnings, errors and requested JSON |
 | `--json` | Emit a machine-readable report with warnings. Live progress also stays off when output is redirected |
 
+## Local diagnostic history
+
+Gobble saves one JSON line per completed command on this machine. On macOS, review recent runs with
+
+```sh
+tail -n 5 ~/Library/Logs/Gobble/history.jsonl
+```
+
+On Linux the file is `$XDG_STATE_HOME/gobble/history.jsonl` or `~/.local/state/gobble/history.jsonl`. Set `GOBBLE_LOG=0` to disable logging. Gobble keeps the current and previous files, each up to 4 MiB. It skips logging if the private directory is unavailable or busy. Oversized reports are marked as truncated.
+
+Records include the time, version, working directory, command arguments, report and errors. Reports can include absolute paths, Git branches, commit IDs, sizes and skip reasons. Review them before sharing. For `all --apply`, the report describes the preview. It does not establish which folders moved.
+
+If a scan misses a folder, run `gobble inspect PATH --json` to measure it and record why the project checks accept or reject the path. This command never moves files. Use `gobble clean PATH` for a full preview including protected entries and open files.
+
 ## Move files to Trash
 
 Stop builds and review the contents first. Choose folders you can rebuild. **The single-folder command with `--apply` moves the folder immediately after checking it.**

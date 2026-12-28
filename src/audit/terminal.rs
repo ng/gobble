@@ -88,6 +88,7 @@ impl Report {
             Action::Scratch => Some("Scratchpads"),
             Action::Clean { apply: true, .. } => Some("Moved to Trash"),
             Action::Clean { apply: false, .. } => Some("Selected folder"),
+            Action::Inspect { .. } => Some("Inspected folder"),
             Action::Trees => None,
         };
         if let Some(label) = label
@@ -191,6 +192,7 @@ impl Report {
                 Action::All { apply: false } => "Passed cleanup checks",
                 Action::Clean { apply: false, .. } => "Cleanup preview",
                 Action::Clean { apply: true, .. } => "Moved to Trash",
+                Action::Inspect { .. } => "Measured only",
                 _ => "Scratchpads",
             };
             println!("\n  {}", style(heading).bold());
@@ -223,9 +225,9 @@ impl Report {
                 }
             }
             Action::All { apply: true } if !self.directories.is_empty() => {}
-            Action::All { .. } | Action::Clean { apply: true, .. } => {
+            Action::Inspect { .. } | Action::All { .. } | Action::Clean { apply: true, .. } => {
                 if let Some(message) = &self.action {
-                    println!("\n  {message}");
+                    println!("\n  {}", message.escape_debug());
                 }
             }
             Action::Trees => {
