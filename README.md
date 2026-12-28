@@ -128,7 +128,7 @@ Gobble checks the project marker, Git ignore rules, tracked files, open files fo
 
 ## Use with coding agents
 
-Run `gobble all --json` after builds finish to report the folders that passed checks. Read `warnings` before interpreting an empty list. For a full inventory, use `gobble --json`. See [the agent integration guide](docs/agents.md) for a copyable `AGENTS.md` section.
+When a task creates substantial build output, run `gobble all --json` once after the last build to report the folders that passed checks. Skip routine turns and small incremental builds. Read `warnings` before interpreting an empty list. For a full inventory, use `gobble --json`. See [the agent integration guide](docs/agents.md) for a copyable `AGENTS.md` section.
 
 ## Development
 

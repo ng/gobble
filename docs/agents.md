@@ -1,6 +1,6 @@
 # Using Gobble with coding agents
 
-Let the agent report disk use after a build. Keep the decision to move files with whoever owns the workspace.
+Let the agent check disk use once after a substantial build or batch of builds. Keep the decision to move files with whoever owns the workspace.
 
 ## Set up
 
@@ -13,8 +13,13 @@ Copy this section into the repository’s `AGENTS.md` or equivalent instructions
 ```md
 ## Build cleanup
 
-After a task that generates large build outputs, wait for builds and tests to
-finish. Run `gobble all --json` once from the repository root.
+Run `gobble all --json` once from the repository root when a task or batch of
+related builds has finished and likely created substantial new disk usage
+(e.g. a clean build, simulator build, release archive or staged install).
+Wait for builds and tests to finish. Skip routine turns, incremental edits,
+small test runs and follow-ups with no substantial new output. Skip the
+entire audit, including staging checks, when these conditions don't apply.
+An explicit disk audit request or low disk space also warrants a check.
 
 - Report the largest paths in `directories` and sum their `bytes`. Treat the
   total as an estimate. Flag paths outside the checkout separately.
