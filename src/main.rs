@@ -5,7 +5,7 @@
 //! scratchpad can itself contain a linked checkout.
 //!
 //! All commands are read-only unless the caller explicitly requests
-//! `clean PATH --apply`. See [the cleanup checks](clean::run) for limits.
+//! `clean PATH --apply` or confirms `all --apply`. See [the cleanup checks](clean::run) for limits.
 //!
 //! # Examples
 //!
@@ -17,10 +17,16 @@
 
 mod audit;
 mod clean;
+mod command;
+mod progress;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use progress::{Mode, Progress};
+use std::{
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+};
 
 #[derive(Parser)]
 #[command(
@@ -31,12 +37,27 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     action: Option<Action>,
+    /// Rescan and preview a numbered build directory (1 is the largest candidate)
+    #[arg(hide = true)]
+    number: Option<std::num::NonZeroUsize>,
     /// Directory containing projects, searched up to three levels deep
     #[arg(long, default_value = ".", global = true)]
     root: PathBuf,
     /// Emit a machine-readable report
     #[arg(long, global = true)]
     json: bool,
+    /// Suppress progress and the text report. Keep warnings, errors and requested JSON
+    #[arg(
+        short,
+        long,
+        visible_alias = "silent",
+        global = true,
+        conflicts_with = "verbose"
+    )]
+    quiet: bool,
+    /// Log each operation and path to stderr
+    #[arg(short, long, global = true)]
+    verbose: bool,
 }
 
 #[derive(Subcommand)]
@@ -47,6 +68,12 @@ enum Action {
     Trees,
     /// Measure selected project-local build outputs
     Caches,
+    /// Preview all build directories and report any failed checks
+    All {
+        /// Ask before moving all directories that pass the preview to Trash
+        #[arg(long)]
+        apply: bool,
+    },
     /// Inspect Claude scratchpads for the current user
     Scratch,
     /// Preview one explicit build directory. Independent of --root
@@ -60,19 +87,81 @@ enum Action {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let report = match cli.action.unwrap_or(Action::Scan) {
-        Action::Clean { path, apply } => clean::run(&path, apply)?,
-        Action::Scratch => audit::scratch()?,
+    let progress = Progress::new(&cli);
+    let action = if let Some(number) = cli.number {
+        anyhow::ensure!(
+            cli.action.is_none(),
+            "Use gobble NUMBER on its own to preview a directory"
+        );
+        let scan = audit::scan(&cli.root, false, true, &progress)?;
+        let path = scan.preview_path(number, &progress)?;
+        Action::Clean { path, apply: false }
+    } else {
+        cli.action.unwrap_or(Action::Scan)
+    };
+    let report = match &action {
+        Action::Clean { path, apply } => clean::run(path, *apply, &progress),
+        Action::All { apply } => {
+            if *apply {
+                anyhow::ensure!(
+                    !cli.quiet
+                        && !cli.json
+                        && io::stdin().is_terminal()
+                        && io::stdout().is_terminal(),
+                    "Batch cleanup requires an interactive terminal and a visible preview. Use gobble all to preview only."
+                );
+            }
+            audit::scan(&cli.root, false, true, &progress)?.preview_all(&progress)
+        }
+        Action::Scratch => audit::scratch(&progress),
         action => audit::scan(
             &cli.root,
             !matches!(action, Action::Caches),
             !matches!(action, Action::Trees),
-        )?,
-    };
+            &progress,
+        ),
+    }?;
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        report.print();
+        if !cli.quiet {
+            report.print(&action, &cli.root, progress);
+        }
+        if cli.quiet || !io::stdout().is_terminal() || !matches!(action, Action::All { .. }) {
+            report.print_warnings(false);
+        }
+        if matches!(action, Action::All { apply: true }) {
+            let paths = report.passed_paths();
+            if !paths.is_empty() {
+                anyhow::ensure!(
+                    cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/trash").is_file(),
+                    "Moving to Trash requires macOS with /usr/bin/trash"
+                );
+                print!(
+                    "\n{}  Move the {} listed folders to Trash? [y/N] ",
+                    Mode::Write.label(),
+                    paths.len()
+                );
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                confirm_batch(&answer, &paths, std::path::Path::new("/usr/bin/trash"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn confirm_batch(
+    answer: &str,
+    paths: &[(&std::path::Path, u64)],
+    trash: &std::path::Path,
+) -> Result<()> {
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        println!("{}  Moving confirmed folders to Trash", Mode::Write.label());
+        clean::apply_batch(paths, trash)?;
+    } else {
+        println!("Cancelled. Nothing moved.");
     }
     Ok(())
 }

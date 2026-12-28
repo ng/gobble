@@ -29,10 +29,12 @@ for arch, target in [("arm", "aarch64"), ("intel", "x86_64")]:
   end
 
 '''
-result += '''  depends_on :macos
+# The first release predates the batch shortcut.
+binaries = '"gobble"' if tag == "v0.1.0" else '"gobble", "gobble!"'
+result += f'''  depends_on :macos
 
   def install
-    bin.install "gobble"
+    bin.install {binaries}
   end
 
 '''

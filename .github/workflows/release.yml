@@ -79,7 +79,9 @@ jobs:
           cd "target/$TARGET/release"
           [[ $(./gobble --version) == "gobble ${TAG#v}" ]]
           ./gobble scan --json --root "$(mktemp -d)" | python3 -c 'import json,sys; assert json.load(sys.stdin)["warnings"] == []'
-          tar -czf "$GITHUB_WORKSPACE/gobble-$TAG-$TARGET.tar.gz" gobble
+          cp "$GITHUB_WORKSPACE/scripts/gobble!" .
+          './gobble!' --help | grep -q -- '--apply'
+          tar -czf "$GITHUB_WORKSPACE/gobble-$TAG-$TARGET.tar.gz" gobble 'gobble!'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
