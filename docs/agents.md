@@ -1,0 +1,33 @@
+# Using Gobble with coding agents
+
+Let the agent report disk use after a build. Keep the decision to move files with whoever owns the workspace.
+
+## Set up
+
+Install Gobble on the machine that runs the build. From the agent’s shell, run `gobble all --json` in a trusted checkout. The command needs Git, du, id and lsof. A remote agent sees the disk in its own environment.
+
+## Repository instructions
+
+Copy this section into the repository’s `AGENTS.md` or equivalent instructions file.
+
+```md
+## Build cleanup
+
+After a task that generates large build outputs, wait for builds and tests to
+finish. Run `gobble all --json` once from the repository root.
+
+- Report the largest paths in `directories` and sum their `bytes`. Treat the
+  total as an estimate. Flag paths outside the checkout separately.
+- Include `disk.available_bytes` and `disk.total_bytes` when present.
+- Summarize `warnings`. If the command fails, say which check failed.
+- Keep outputs needed for ongoing work. Ask before moving files.
+  Never pipe approval into Gobble or run unattended batch cleanup.
+```
+
+## Review the result
+
+`gobble --json` lists measured directories. `gobble all --json` lists only those that passed the cleanup checks. The latter can still contain work you want to keep. In particular, Git ignores many files it cannot restore.
+
+For example, an agent might report “Two build folders passed checks, totaling 1.8 GiB. The largest is `client/node_modules`. Gobble skipped `server/target` because a process has a file open. Nothing moved.”
+
+On macOS, use `gobble clean <path>` to check a specific folder. For a batch, run `gobble!` in an interactive terminal and review the fresh list before answering. Press Enter to cancel. Items in Trash continue using disk space.

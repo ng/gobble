@@ -324,3 +324,149 @@ fn build_outputs_are_sorted_largest_first_and_skip_symlinks() {
     assert!(dirs[0]["path"].as_str().unwrap().ends_with("/.build"));
     assert!(dirs[0]["bytes"].as_u64() > dirs[1]["bytes"].as_u64());
 }
+
+#[test]
+fn discovery_warns_on_unreadable_child_and_scans_siblings() {
+    let f = Fixture::new("partial");
+    f.git(&["worktree", "add", "--detach", "workspace/good"]);
+    fs::create_dir(f.0.join("workspace/good/target")).unwrap();
+    f.write("workspace/good/target/example", "data");
+    // A symlink loop makes the metadata lookup fail even when running as root.
+    fs::create_dir(f.0.join("workspace/bad")).unwrap();
+    symlink(".git", f.0.join("workspace/bad/.git")).unwrap();
+    let report = f.report(&["caches", "--root", "workspace", "--json"]);
+    assert!(report["directories"].as_array().unwrap().iter().any(|d| {
+        d["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("workspace/good/target")
+    }));
+    let warnings = report["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].as_str().unwrap().contains("workspace/bad"));
+    assert!(!f.run(&["--root", "workspace/bad"]).status.success());
+}
+
+#[test]
+fn quiet_suppresses_normal_output_but_preserves_errors_and_json() {
+    let f = Fixture::new("quiet");
+    for flag in ["-q", "--quiet", "--silent"] {
+        let out = f.run(&["scan", flag]);
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    }
+    let err = f.run(&["-q", "clean", "missing"]);
+    assert!(!err.status.success());
+    assert!(err.stdout.is_empty() && !err.stderr.is_empty());
+    let mut quiet = f.report(&["-q", "--json"]);
+    let mut normal = f.report(&["--json"]);
+    assert!(normal["disk"]["total_bytes"].as_u64().unwrap() > 0);
+    // Available space can change between scans.
+    for r in [&mut quiet, &mut normal] {
+        assert!(r["disk"]["available_bytes"].is_u64());
+        r["disk"]["available_bytes"] = 0.into();
+    }
+    assert_eq!(quiet, normal);
+}
+
+#[test]
+fn verbose_logs_operations_separately_from_json() {
+    let f = Fixture::new("verbose");
+    fs::create_dir(f.0.join("target")).unwrap();
+    let out = f.run(&["caches", "--verbose", "--json"]);
+    assert!(out.status.success());
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(log.contains("Listing worktrees"));
+    assert!(log.contains(&format!("Measuring  {}/target", f.0.display())));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["directories"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn numbered_preview_skips_ineligible_outputs_and_never_applies() {
+    let f = Fixture::new("numbered");
+    f.write("package.json", "{}");
+    f.write(".gitignore", "/target/\n/.next/\n");
+    for (name, len) in [("node_modules", 256), ("target", 128), (".next", 16)] {
+        fs::create_dir(f.0.join(name)).unwrap();
+        f.write(&format!("{name}/data"), &"x".repeat(len * 1024));
+    }
+    for (number, name) in [("1", "target"), ("2", ".next")] {
+        let r = f.report(&[number, "--json"]);
+        assert_eq!(
+            r["directories"][0]["path"],
+            f.0.join(name).to_str().unwrap()
+        );
+        assert!(r["action"].as_str().unwrap().contains("Preview"));
+    }
+    for args in [
+        &["0"][..],
+        &["3"],
+        &["1", "--apply"],
+        &["1", "clean", "target", "--apply"],
+    ] {
+        assert!(!f.run(args).status.success());
+    }
+    assert!(f.0.join("target/data").exists());
+}
+
+#[test]
+fn all_previews_valid_outputs_and_reports_refusals() {
+    let f = Fixture::new("all");
+    f.write("package.json", "{}");
+    f.write(".gitignore", "/target/\n/.next/\n");
+    for dir in ["target", ".next"] {
+        fs::create_dir(f.0.join(dir)).unwrap();
+    }
+    f.write("target/example", "keep");
+    f.write(".next/.env", "protected");
+    let r = f.report(&["all", "--json"]);
+    assert_eq!(r["directories"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        r["directories"][0]["path"],
+        f.0.join("target").to_str().unwrap()
+    );
+    assert!(r["action"].as_str().unwrap().contains("1 of 2"));
+    assert!(
+        r["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("Protected entry")
+    );
+    assert!(f.0.join("target/example").exists());
+    assert!(f.0.join(".next/.env").exists());
+}
+
+#[test]
+fn batch_apply_requires_visible_interactive_confirmation() {
+    let f = Fixture::new("batch-no-tty");
+    for args in [
+        &["all", "--apply"][..],
+        &["all", "--apply", "--json"],
+        &["all", "--apply", "-q"],
+    ] {
+        let out = f.run(args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("interactive terminal"));
+    }
+}
+
+#[test]
+fn empty_batch_omits_stats_and_distinguishes_skipped_folders() {
+    let f = Fixture::new("empty-batch");
+    let empty = f.run(&["all"]);
+    assert!(empty.status.success());
+    let text = String::from_utf8(empty.stdout).unwrap();
+    assert!(text.contains("No build folders found."));
+    assert!(!text.contains("0 of 0") && !text.contains("0 B"));
+    fs::create_dir(f.0.join("target")).unwrap();
+    f.write("target/.env", "keep");
+    let skipped = f.report(&["all", "--json"]);
+    assert_eq!(skipped["action"], "No build folders passed cleanup checks.");
+    assert!(
+        skipped["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("Protected entry")
+    );
+}

@@ -1,5 +1,7 @@
+use crate::Progress;
 use crate::audit::{OUTPUTS, Report, git};
 use anyhow::{Context, Result, bail, ensure};
+use console::style;
 use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -33,7 +35,7 @@ fn check_contents(dir: &Path, dev: u64) -> Result<()> {
     Ok(())
 }
 
-fn validate(input: &Path) -> Result<PathBuf> {
+pub fn validate(input: &Path) -> Result<PathBuf> {
     let name = input.file_name().context("Expected a build directory")?;
     ensure!(!input.is_symlink(), "Refusing a directory symlink");
     let absolute = input.canonicalize()?;
@@ -41,11 +43,19 @@ fn validate(input: &Path) -> Result<PathBuf> {
         absolute.is_dir() && absolute.file_name() == Some(name),
         "Expected a real build directory"
     );
+    let project = check_project(&absolute)?;
+    validate_filesystem(&absolute, project.metadata()?.dev())?;
+    Ok(absolute)
+}
+
+// The scan can rule out unsuitable projects without traversing their contents.
+// A preview or apply must still run the complete validation above.
+pub fn check_project(absolute: &Path) -> Result<&Path> {
     let (suffix, marker) = OUTPUTS
         .iter()
         .find(|(s, _)| absolute.ends_with(s))
         .context("Unsupported output directory")?;
-    let mut project = absolute.as_path();
+    let mut project = absolute;
     for _ in Path::new(suffix).components() {
         project = project.parent().context("Invalid project path")?;
     }
@@ -77,8 +87,7 @@ fn validate(input: &Path) -> Result<PathBuf> {
         ignored.status.success(),
         "Git does not ignore this directory"
     );
-    validate_filesystem(&absolute, project.metadata()?.dev())?;
-    Ok(absolute)
+    Ok(project)
 }
 
 fn validate_filesystem(output: &Path, project_device: u64) -> Result<()> {
@@ -89,7 +98,7 @@ fn validate_filesystem(output: &Path, project_device: u64) -> Result<()> {
     check_contents(output, project_device)
 }
 
-fn check_busy(path: &Path) -> Result<()> {
+pub fn open_files() -> Result<Vec<u8>> {
     let uid = Command::new("id").arg("-u").output()?;
     let uid = std::str::from_utf8(&uid.stdout)?.trim().parse::<u32>()?;
     let out = Command::new("lsof")
@@ -99,7 +108,11 @@ fn check_busy(path: &Path) -> Result<()> {
         out.status.success() && out.stderr.is_empty() && !out.stdout.is_empty(),
         "Cannot check open files with lsof"
     );
-    for field in out.stdout.split(|b| *b == 0) {
+    Ok(out.stdout)
+}
+
+pub fn check_busy(path: &Path, files: &[u8]) -> Result<()> {
+    for field in files.split(|b| *b == 0) {
         if let Some(bytes) = field.strip_prefix(b"n") {
             let file = Path::new(std::ffi::OsStr::from_bytes(bytes));
             if file.starts_with(path) {
@@ -118,33 +131,75 @@ fn check_busy(path: &Path) -> Result<()> {
 /// not lock the directory against concurrent changes.
 ///
 /// Returns an error if a safety check fails or Trash does not move the path.
-pub fn run(input: &Path, apply: bool) -> Result<Report> {
-    run_with_trash(input, apply, Path::new("/usr/bin/trash"))
+pub fn run(input: &Path, apply: bool, progress: &Progress) -> Result<Report> {
+    run_with_trash(input, apply, Path::new("/usr/bin/trash"), progress)
 }
 
-fn run_with_trash(input: &Path, apply: bool, trash: &Path) -> Result<Report> {
+// Only revisit the exact absolute paths displayed in the confirmed preview.
+pub fn apply_batch(paths: &[&Path], trash: &Path) -> Result<()> {
+    let mut moved = 0;
+    for path in paths {
+        let name = path.to_string_lossy().escape_debug().to_string();
+        println!("{}      {name}", style("Rechecking").blue().bright());
+        match move_checked(path, path, trash, &Progress::Hidden) {
+            Ok(()) => {
+                moved += 1;
+                println!("{}  {name}", style("Moved to Trash").green());
+            }
+            Err(error) => eprintln!(
+                "{}         {name} · {}",
+                style("Skipped").for_stderr().yellow(),
+                error.to_string().escape_debug()
+            ),
+        }
+    }
+    let summary = style(format!("Moved {moved} of {} to Trash.", paths.len())).bold();
+    println!(
+        "{}",
+        if moved == paths.len() {
+            summary.green()
+        } else {
+            summary.red()
+        }
+    );
+    ensure!(moved == paths.len(), "Some directories could not be moved");
+    Ok(())
+}
+
+fn run_with_trash(input: &Path, apply: bool, trash: &Path, progress: &Progress) -> Result<Report> {
+    progress.show("Validating build directory", input);
     let path = validate(input)?;
     let mut report = Report::default();
-    report.measure(&path)?;
-    check_busy(&path)?;
+    report.measure(&path, progress)?;
     if apply {
-        ensure!(
-            cfg!(target_os = "macos") && trash.is_file(),
-            "Apply requires macOS with /usr/bin/trash"
-        );
-        ensure!(validate(input)? == path, "Path changed since preview");
-        let status = Command::new(trash).arg(&path).output()?;
-        ensure!(
-            status.status.success() && !path.try_exists()?,
-            "Trash failed: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
+        move_checked(input, &path, trash, progress)?;
         report.action =
             Some("Moved to Trash. Space is reclaimed when the item is deleted from Trash.".into());
     } else {
+        progress.show("Checking open files", &path);
+        check_busy(&path, &open_files()?)?;
         report.action = Some("Preview only. Add --apply to move this directory to Trash.".into());
     }
     Ok(report)
+}
+
+fn move_checked(input: &Path, path: &Path, trash: &Path, progress: &Progress) -> Result<()> {
+    ensure!(
+        cfg!(target_os = "macos") && trash.is_file(),
+        "Apply requires macOS with /usr/bin/trash"
+    );
+    progress.show("Checking open files", path);
+    check_busy(path, &open_files()?)?;
+    progress.show("Rechecking build directory", path);
+    ensure!(validate(input)? == path, "Path changed since preview");
+    progress.show("Moving to Trash", path);
+    let status = Command::new(trash).arg(path).output()?;
+    ensure!(
+        status.status.success() && !path.try_exists()?,
+        "Trash failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    Ok(())
 }
 
 #[cfg(test)]
