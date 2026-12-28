@@ -1,14 +1,22 @@
 class Gobble < Formula
   desc "Inspect Git worktrees, agent scratchpads, and build outputs"
   homepage "https://github.com/ng/gobble"
-  url "https://github.com/ng/gobble/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "9c68744f10ccf3ad55721599b9aae644542aed58fc142e218efaa92d7b4251b4"
+  version "0.1.0"
 
-  depends_on "rust" => :build
+  on_arm do
+    url "https://github.com/ng/gobble/releases/download/v0.1.0/gobble-v0.1.0-aarch64-apple-darwin.tar.gz"
+    sha256 "5efb342df9bfed62725f9df1847ca0a7f7d1d0dabeae7a1a262f336dee04bf89"
+  end
+
+  on_intel do
+    url "https://github.com/ng/gobble/releases/download/v0.1.0/gobble-v0.1.0-x86_64-apple-darwin.tar.gz"
+    sha256 "60dc316d10e9a91233996e8330379a54b9d72e365910b6da3bb8e755e4ade3dd"
+  end
+
   depends_on :macos
 
   def install
-    system "cargo", "install", *std_cargo_args
+    bin.install "gobble"
   end
 
   test do
