@@ -11,6 +11,10 @@ use std::{
 };
 
 fn check_contents(dir: &Path, dev: u64) -> Result<()> {
+    check_tree(dir, dev, stage_group(dir).is_some())
+}
+
+fn check_tree(dir: &Path, dev: u64, stage: bool) -> Result<()> {
     for entry in fs::read_dir(dir)
         .map_err(|error| anyhow::anyhow!("Cannot inspect {}: {error}", dir.display()))?
     {
@@ -27,12 +31,26 @@ fn check_contents(dir: &Path, dev: u64) -> Result<()> {
             "Protected entry: {}",
             entry.path().display()
         );
-        if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        if stage {
+            ensure!(
+                kind.is_file() || kind.is_dir(),
+                "Unexpected staging entry: {}",
+                entry.path().display()
+            );
+        } else {
+            ensure!(
+                stage_group(&entry.path()).is_none(),
+                "Protected rollback: {}",
+                entry.path().display()
+            );
+        }
+        if kind.is_dir() {
             ensure!(
                 entry.metadata()?.dev() == dev,
                 "Another filesystem is mounted inside the directory"
             );
-            check_contents(&entry.path(), dev)?;
+            check_tree(&entry.path(), dev, stage)?;
         }
     }
     Ok(())
@@ -48,25 +66,96 @@ pub fn validate(input: &Path) -> Result<PathBuf> {
     );
     let project = check_project(&absolute)?;
     validate_filesystem(&absolute, project.metadata()?.dev())?;
+    if let Some(group) = stage_group(&absolute) {
+        check_rollback(&absolute, group)?;
+    }
     Ok(absolute)
+}
+
+// Only explicit paths qualify. Never add staging folders to batch discovery.
+fn stage_group(path: &Path) -> Option<&str> {
+    if path.parent()?.file_name()? != ".build" {
+        return None;
+    }
+    let (group, id) = path.file_name()?.to_str()?.split_once('-')?;
+    (matches!(group, "mac" | "install")
+        && id.len() == 6
+        && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+    .then_some(group)
+}
+
+fn verified_app(stage: &Path) -> Result<Vec<u8>> {
+    let app = stage.join("Previous.app");
+    let mut entries = fs::read_dir(stage)?;
+    ensure!(
+        entries
+            .next()
+            .transpose()?
+            .is_some_and(|e| e.file_name() == "Previous.app")
+            && entries.next().is_none()
+            && app.symlink_metadata()?.is_dir(),
+        "Expected only Previous.app"
+    );
+    let verify = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&app)
+        .read_output()?;
+    ensure!(verify.status.success(), "Cannot verify {}", app.display());
+    let id = Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleIdentifier", "raw"])
+        .arg(app.join("Contents/Info.plist"))
+        .read_output()?;
+    ensure!(
+        id.status.success() && !id.stdout.trim_ascii().is_empty(),
+        "Missing bundle identifier"
+    );
+    Ok(id.stdout)
+}
+
+fn check_rollback(path: &Path, group: &str) -> Result<()> {
+    let metadata = path.metadata()?;
+    let modified = metadata.modified()?;
+    let id = verified_app(path)?;
+    for entry in fs::read_dir(path.parent().context("Missing staging parent")?)? {
+        let entry = entry?;
+        if stage_group(&entry.path()) == Some(group)
+            && entry.file_type()?.is_dir()
+            && entry.metadata()?.modified()? > modified
+            && validate_filesystem(&entry.path(), metadata.dev()).is_ok()
+            && verified_app(&entry.path()).is_ok_and(|other| other == id)
+        {
+            return Ok(());
+        }
+    }
+    bail!("Keeping rollback: no newer verified {group} backup of the same app")
 }
 
 // The scan can rule out unsuitable projects without traversing their contents.
 // A preview or apply must still run the complete validation above.
 pub fn check_project(absolute: &Path) -> Result<&Path> {
-    let (suffix, marker) = OUTPUTS
-        .iter()
-        .find(|(s, _)| absolute.ends_with(s))
-        .context("Unsupported output directory")?;
-    let mut project = absolute;
-    for _ in Path::new(suffix).components() {
-        project = project.parent().context("Invalid project path")?;
-    }
+    let (project, suffix, marker) = if stage_group(absolute).is_some() {
+        let root = absolute
+            .parent()
+            .and_then(Path::parent)
+            .context("Invalid staging path")?;
+        (root, absolute.strip_prefix(root)?, "Package.swift")
+    } else {
+        let &(suffix, marker) = OUTPUTS
+            .iter()
+            .find(|(s, _)| absolute.ends_with(s))
+            .context("Unsupported output directory")?;
+        let suffix = Path::new(suffix);
+        let root = absolute
+            .ancestors()
+            .nth(suffix.components().count())
+            .context("Invalid project path")?;
+        (root, suffix, marker)
+    };
     ensure!(
         project.join(".git").try_exists()?,
         "Expected a Git checkout root"
     );
-    if *marker == "*.tf" {
+    if marker == "*.tf" {
         ensure!(
             fs::read_dir(project)?
                 .filter_map(Result::ok)
@@ -77,14 +166,16 @@ pub fn check_project(absolute: &Path) -> Result<&Path> {
         ensure!(project.join(marker).is_file(), "Missing {marker}");
     }
     let files = git(project)
-        .args(["ls-files", "-z", "--", suffix])
+        .args(["ls-files", "-z", "--"])
+        .arg(suffix)
         .read_output()?;
     ensure!(
         files.status.success() && files.stdout.is_empty(),
         "Cannot establish that the directory is untracked"
     );
     let ignored = git(project)
-        .args(["check-ignore", "-q", "--", suffix])
+        .args(["check-ignore", "-q", "--"])
+        .arg(suffix)
         .read_output()?;
     ensure!(
         ignored.status.success(),
