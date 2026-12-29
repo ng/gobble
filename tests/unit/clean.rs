@@ -92,3 +92,109 @@ fn batch_rechecks_each_approved_path_and_skips_newly_protected_files() {
     crate::confirm_batch("yes", &[(&next, 0)], &tool).unwrap();
     assert!(f.0.join(".next.moved").is_dir());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn explicit_stage_needs_a_newer_matching_verified_rollback() {
+    use std::time::{Duration, SystemTime};
+    let f = Fixture::new("stage");
+    f.write("Package.swift", "");
+    f.write(".gitignore", "/.build/\n");
+    let build = f.0.join(".build");
+    let make = |name: &str, id: &str| {
+        let stage = build.join(name);
+        let app = stage.join("Previous.app");
+        let contents = app.join("Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        fs::copy("/usr/bin/true", contents.join("MacOS/Test")).unwrap();
+        fs::write(
+            contents.join("Info.plist"),
+            format!(
+                r#"<plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>{id}</string>
+            <key>CFBundleExecutable</key><string>Test</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            </dict></plist>"#
+            ),
+        )
+        .unwrap();
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(app)
+                .status()
+                .unwrap()
+                .success()
+        );
+        stage
+    };
+    let old = make("mac-abc123", "example.test");
+    fs::File::open(&old)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    make("install-abc123", "example.test");
+    make("mac-def456", "example.other");
+    assert!(
+        validate(&old)
+            .unwrap_err()
+            .to_string()
+            .contains("Keeping rollback")
+    );
+    let new = make("mac-xyz123", "example.test");
+    assert_eq!(validate(&old).unwrap(), old);
+    assert!(validate(&new).is_err());
+    assert!(validate(&build).is_err());
+    f.write(".build/mac-xyz123/extra", "keep");
+    assert!(validate(&old).is_err());
+    f.write(".build/mac-abc123/.env", "keep");
+    assert!(
+        validate(&old)
+            .unwrap_err()
+            .to_string()
+            .contains("Protected entry")
+    );
+    f.git(&["add", "-f", ".build/mac-abc123/.env"]);
+    assert!(
+        check_project(&old)
+            .unwrap_err()
+            .to_string()
+            .contains("untracked")
+    );
+}
+
+#[test]
+fn only_exact_stage_names_are_recognized() {
+    for path in [
+        "mac-abc123",
+        ".build/mac-current",
+        ".build/install-12345!",
+        ".build/other-123456",
+        ".build/audit/run-123456",
+    ] {
+        assert!(stage_group(Path::new(path)).is_none());
+    }
+}
+
+#[test]
+fn staging_paths_reject_links_and_protect_the_parent() {
+    let f = Fixture::new("stage-links");
+    f.write("Package.swift", "");
+    f.write(".gitignore", "/.build/\n");
+    let build = f.0.join(".build");
+    let stage = build.join("install-aB3456");
+    fs::create_dir_all(&stage).unwrap();
+    std::os::unix::fs::symlink(&f.0, stage.join("Previous.app")).unwrap();
+    assert!(
+        validate(&stage)
+            .unwrap_err()
+            .to_string()
+            .contains("Unexpected staging entry")
+    );
+    assert!(
+        validate(&build)
+            .unwrap_err()
+            .to_string()
+            .contains("Protected rollback")
+    );
+}

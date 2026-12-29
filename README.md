@@ -122,6 +122,8 @@ gobble clean ./target          # Preview only
 gobble clean ./target --apply  # Move this folder to Trash on macOS
 ```
 
+On macOS, you can preview an individual Swift package rollback with `gobble clean .build/mac-abc123`. Gobble recognizes `mac-` and `install-` followed by six ASCII letters or digits directly under `.build`. The folder must contain only a signed `Previous.app` with no symlinks. A newer folder in the same group must also pass signature verification and have the same bundle identifier. Gobble compares directory modification times. Check that the retained backup works before approving a move. Gobble skips the enclosing `.build` during cleanup and never selects these rollbacks for batch cleanup.
+
 For a batch, `gobble!` runs `gobble all --apply`. Use the longer command if your shell expands exclamation marks. Gobble requires an interactive terminal, shows a fresh list and asks once. It rechecks each approved path before moving it, one at a time. Skipped folders stay in place.
 
 Gobble checks the project marker, Git ignore rules, tracked files, open files for your user, and selected sensitive entries such as `.env`, private keys and nested checkouts. It refuses directory symlink targets and mounts on another device. These checks are best effort. Ignored folders can contain work that Git cannot restore. Shared files and filesystem clones can make measured sizes exceed the space eventually reclaimed.
