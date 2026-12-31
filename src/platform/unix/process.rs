@@ -1,4 +1,4 @@
-//! Bound read-only subprocesses. Never interrupt a Trash move mid-operation.
+//! Drain and time out read-only subprocesses with poll and process groups.
 use anyhow::{Context, Result};
 use rustix::{
     event::{PollFd, PollFlags, poll},
@@ -11,17 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub trait ReadCommand {
-    fn read_output(&mut self) -> Result<Output>;
-}
-
-impl ReadCommand for Command {
-    fn read_output(&mut self) -> Result<Output> {
-        run(self, Duration::from_secs(60))
-    }
-}
-
-fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
+pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
     let mut child = command
         .process_group(0)
         .stdin(Stdio::null())
@@ -113,10 +103,11 @@ fn stalled_checks_fail_without_returning_partial_output() {
 
 #[test]
 fn drains_both_pipes_before_reading_exit_status() {
-    let out = Command::new("sh")
-        .args(["-c", "head -c 131072 /dev/zero; echo warning >&2; exit 7"])
-        .read_output()
-        .unwrap();
+    let out = run(
+        Command::new("sh").args(["-c", "head -c 131072 /dev/zero; echo warning >&2; exit 7"]),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     assert_eq!(out.stdout.len(), 131072);
     assert_eq!(out.stderr, b"warning\n");
     assert_eq!(out.status.code(), Some(7));

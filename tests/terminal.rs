@@ -1,3 +1,5 @@
+// The tests need the pseudo-terminals of Unix.
+#![cfg(unix)]
 mod common;
 
 use common::Fixture;

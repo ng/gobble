@@ -1,11 +1,11 @@
 use crate::Progress;
 use crate::audit::{OUTPUTS, Report, git};
-use crate::command::ReadCommand;
+use crate::platform::{self, OpenFiles, ReadCommand, TRASH, Trash};
+use crate::unity;
 use anyhow::{Context, Result, bail, ensure};
 use console::style;
 use std::{
     fs,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -27,7 +27,8 @@ fn check_tree(dir: &Path, dev: u64, stage: bool) -> Result<()> {
             ) && !name.starts_with(".env")
                 && ![".pem", ".p12", ".p8", ".key", ".tfstate", ".sqlite", ".db"]
                     .iter()
-                    .any(|s| name.ends_with(s)),
+                    .any(|s| name.ends_with(s))
+                || unity::is_cache_database(&entry.path()),
             "Protected entry: {}",
             entry.path().display()
         );
@@ -45,9 +46,13 @@ fn check_tree(dir: &Path, dev: u64, stage: bool) -> Result<()> {
                 entry.path().display()
             );
         }
+        ensure!(
+            !platform::mounted_link(&entry)?,
+            "Another filesystem is mounted inside the directory"
+        );
         if kind.is_dir() {
             ensure!(
-                entry.metadata()?.dev() == dev,
+                platform::device(&entry.path())? == dev,
                 "Another filesystem is mounted inside the directory"
             );
             check_tree(&entry.path(), dev, stage)?;
@@ -59,13 +64,13 @@ fn check_tree(dir: &Path, dev: u64, stage: bool) -> Result<()> {
 pub fn validate(input: &Path) -> Result<PathBuf> {
     let name = input.file_name().context("Expected a build directory")?;
     ensure!(!input.is_symlink(), "Refusing a directory symlink");
-    let absolute = input.canonicalize()?;
+    let absolute = platform::canonicalize(input)?;
     ensure!(
         absolute.is_dir() && absolute.file_name() == Some(name),
         "Expected a real build directory"
     );
     let project = check_project(&absolute)?;
-    validate_filesystem(&absolute, project.metadata()?.dev())?;
+    validate_filesystem(&absolute, platform::device(project)?)?;
     if let Some(group) = stage_group(&absolute) {
         check_rollback(&absolute, group)?;
     }
@@ -85,6 +90,7 @@ fn stage_group(path: &Path) -> Option<&str> {
 }
 
 fn verified_app(stage: &Path) -> Result<Vec<u8>> {
+    ensure!(!cfg!(windows), "App verification requires macOS");
     let app = stage.join("Previous.app");
     let mut entries = fs::read_dir(stage)?;
     ensure!(
@@ -113,15 +119,15 @@ fn verified_app(stage: &Path) -> Result<Vec<u8>> {
 }
 
 fn check_rollback(path: &Path, group: &str) -> Result<()> {
-    let metadata = path.metadata()?;
-    let modified = metadata.modified()?;
+    let modified = path.metadata()?.modified()?;
+    let device = platform::device(path)?;
     let id = verified_app(path)?;
     for entry in fs::read_dir(path.parent().context("Missing staging parent")?)? {
         let entry = entry?;
         if stage_group(&entry.path()) == Some(group)
             && entry.file_type()?.is_dir()
             && entry.metadata()?.modified()? > modified
-            && validate_filesystem(&entry.path(), metadata.dev()).is_ok()
+            && validate_filesystem(&entry.path(), device).is_ok()
             && verified_app(&entry.path()).is_ok_and(|other| other == id)
         {
             return Ok(());
@@ -139,6 +145,9 @@ pub fn check_project(absolute: &Path) -> Result<&Path> {
             .and_then(Path::parent)
             .context("Invalid staging path")?;
         (root, absolute.strip_prefix(root)?, "Package.swift")
+    } else if unity::is_folder(absolute) {
+        let root = absolute.parent().context("Invalid project path")?;
+        (root, absolute.strip_prefix(root)?, unity::MARKER)
     } else {
         let &(suffix, marker) = OUTPUTS
             .iter()
@@ -151,10 +160,18 @@ pub fn check_project(absolute: &Path) -> Result<&Path> {
             .context("Invalid project path")?;
         (root, suffix, marker)
     };
-    ensure!(
-        project.join(".git").try_exists()?,
-        "Expected a Git checkout root"
-    );
+    if marker == unity::MARKER {
+        // Unity projects often live in a subfolder of the checkout.
+        ensure!(
+            project.ancestors().any(|dir| dir.join(".git").exists()),
+            "Expected a Git checkout"
+        );
+    } else {
+        ensure!(
+            project.join(".git").try_exists()?,
+            "Expected a Git checkout root"
+        );
+    }
     if marker == "*.tf" {
         ensure!(
             fs::read_dir(project)?
@@ -165,7 +182,16 @@ pub fn check_project(absolute: &Path) -> Result<&Path> {
     } else {
         ensure!(project.join(marker).is_file(), "Missing {marker}");
     }
-    let files = git(project)
+    ensure!(
+        marker != unity::MARKER || unity::can_rebuild(absolute),
+        "Unity cannot restore old logs"
+    );
+    let mut files = git(project);
+    if cfg!(windows) {
+        // The name on disk can differ in case from the tracked one.
+        files.arg("--icase-pathspecs");
+    }
+    let files = files
         .args(["ls-files", "-z", "--"])
         .arg(suffix)
         .read_output()?;
@@ -186,38 +212,24 @@ pub fn check_project(absolute: &Path) -> Result<&Path> {
 
 fn validate_filesystem(output: &Path, project_device: u64) -> Result<()> {
     ensure!(
-        output.metadata()?.dev() == project_device,
+        platform::device(output)? == project_device,
         "Refusing a mounted directory"
     );
     check_contents(output, project_device)
 }
 
-pub fn open_files() -> Result<Vec<u8>> {
-    let uid = Command::new("id").arg("-u").read_output()?;
-    let uid = std::str::from_utf8(&uid.stdout)?.trim().parse::<u32>()?;
-    let out = Command::new("lsof")
-        .args(["-nP", "-u", &uid.to_string(), "-F0n"])
-        .read_output()?;
-    ensure!(
-        out.status.success() && out.stderr.is_empty() && !out.stdout.is_empty(),
-        "Cannot check open files with lsof"
-    );
-    Ok(out.stdout)
-}
-
-pub fn check_busy(path: &Path, files: &[u8]) -> Result<()> {
-    for field in files.split(|b| *b == 0) {
-        if let Some(bytes) = field.strip_prefix(b"n") {
-            let file = Path::new(std::ffi::OsStr::from_bytes(bytes));
-            if file.starts_with(path) {
-                bail!("In use: {}", file.display())
-            }
-        }
+pub fn check_busy(path: &Path, files: &OpenFiles) -> Result<()> {
+    for lock in unity::locks(path) {
+        ensure!(
+            !platform::lock_held(&lock, files)?,
+            "In use: Unity has this project open ({})",
+            lock.display()
+        );
     }
-    Ok(())
+    platform::check_busy(path, files)
 }
 
-/// Preview the selected build directory or send it to the macOS Trash.
+/// Preview the selected build directory or send it to the Trash or Recycle Bin.
 ///
 /// Both modes validate the project, inspect the contents and look for
 /// open files belonging to the current user. Apply mode repeats path
@@ -226,31 +238,31 @@ pub fn check_busy(path: &Path, files: &[u8]) -> Result<()> {
 ///
 /// Returns an error if a safety check fails or Trash does not move the path.
 pub fn run(input: &Path, apply: bool, progress: &Progress) -> Result<Report> {
-    run_with_trash(input, apply, Path::new("/usr/bin/trash"), progress)
+    run_with_trash(input, apply, &Trash::system(), progress)
 }
 
 // Only revisit the exact absolute paths displayed in the confirmed preview.
-pub fn apply_batch(paths: &[(&Path, u64)], trash: &Path) -> Result<()> {
+pub fn apply_batch(paths: &[(&Path, u64)], trash: &Trash) -> Result<()> {
     let mut moved = 0;
     let mut bytes = 0;
     for &(path, size) in paths {
-        let name = path.to_string_lossy().escape_debug().to_string();
+        let name = platform::printable(&path.to_string_lossy());
         println!("{}      {name}", style("Rechecking").blue().bright());
         match move_checked(path, path, trash, &Progress::Hidden) {
             Ok(()) => {
                 moved += 1;
                 bytes += size;
-                println!("{}  {name}", style("Moved to Trash").green());
+                println!("{}  {name}", style(format!("Moved to {TRASH}")).green());
             }
             Err(error) => eprintln!(
                 "{}         {name} · {}",
                 style("Skipped").for_stderr().yellow(),
-                error.to_string().escape_debug()
+                platform::printable(&error.to_string())
             ),
         }
     }
     let summary = style(format!(
-        "Moved {moved} of {} to Trash · {} measured before cleanup.",
+        "Moved {moved} of {} to {TRASH} · {} measured before cleanup.",
         paths.len(),
         indicatif::HumanBytes(bytes)
     ))
@@ -264,44 +276,43 @@ pub fn apply_batch(paths: &[(&Path, u64)], trash: &Path) -> Result<()> {
         }
     );
     if moved > 0 {
-        println!("Files in Trash still use disk space until permanently deleted.");
+        println!("Files in {TRASH} still use disk space until permanently deleted.");
     }
     ensure!(moved == paths.len(), "Some directories could not be moved");
     Ok(())
 }
 
-fn run_with_trash(input: &Path, apply: bool, trash: &Path, progress: &Progress) -> Result<Report> {
+fn run_with_trash(input: &Path, apply: bool, trash: &Trash, progress: &Progress) -> Result<Report> {
     progress.show("Validating build directory", input);
     let path = validate(input)?;
     let mut report = Report::default();
     report.measure(&path, progress)?;
     if apply {
         move_checked(input, &path, trash, progress)?;
-        report.action =
-            Some("Moved to Trash. Space is reclaimed when the item is deleted from Trash.".into());
+        report.action = Some(format!(
+            "Moved to {TRASH}. Space is reclaimed when the item is deleted from {TRASH}."
+        ));
     } else {
         progress.show("Checking open files", &path);
-        check_busy(&path, &open_files()?)?;
-        report.action = Some("Preview only. Add --apply to move this directory to Trash.".into());
+        check_busy(&path, &platform::open_files(&[&path])?)?;
+        report.action = Some(format!(
+            "Preview only. Add --apply to move this directory to {TRASH}."
+        ));
     }
     Ok(report)
 }
 
-fn move_checked(input: &Path, path: &Path, trash: &Path, progress: &Progress) -> Result<()> {
-    ensure!(
-        cfg!(target_os = "macos") && trash.is_file(),
-        "Apply requires macOS with /usr/bin/trash"
-    );
+fn move_checked(input: &Path, path: &Path, trash: &Trash, progress: &Progress) -> Result<()> {
+    trash.require()?;
     progress.show("Checking open files", path);
-    check_busy(path, &open_files()?)?;
+    check_busy(path, &platform::open_files(&[path])?)?;
     progress.show("Rechecking build directory", path);
     ensure!(validate(input)? == path, "Path changed since preview");
-    progress.show("Moving to Trash", path);
-    let status = Command::new(trash).arg(path).output()?;
+    progress.show(&format!("Moving to {TRASH}"), path);
+    trash.send(path)?;
     ensure!(
-        status.status.success() && !path.try_exists()?,
-        "Trash failed: {}",
-        String::from_utf8_lossy(&status.stderr)
+        !path.try_exists()?,
+        "The folder is still there after moving it to {TRASH}"
     );
     Ok(())
 }

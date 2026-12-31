@@ -4,7 +4,7 @@ Let the agent check disk use once after a substantial build or batch of builds. 
 
 ## Set up
 
-Install Gobble on the machine that runs the build. From the agent’s shell, run `gobble all --json` in a trusted checkout. The command needs Git, du, id and lsof. A remote agent sees the disk in its own environment.
+Install Gobble on the machine that runs the build. From the agent’s shell, run `gobble all --json` in a trusted checkout. The command needs Git, and on macOS and Linux also du, id and lsof. A remote agent sees the disk in its own environment.
 
 ## Repository instructions
 
@@ -23,6 +23,8 @@ An explicit disk audit request or low disk space also warrants a check.
 
 - Report the largest paths in `directories` and sum their `bytes`. Treat the
   total as an estimate. Flag paths outside the checkout separately.
+- Mention how long ago `last_used_unix` was, and any `note` on a directory,
+  such as the slow next start after removing a Unity `Library`.
 - Include `disk.available_bytes` and `disk.total_bytes` when present.
 - Summarize `warnings`. If the command fails, say which check failed.
 - For missed build outputs, run `gobble inspect PATH --json` on each known
@@ -37,4 +39,4 @@ An explicit disk audit request or low disk space also warrants a check.
 
 For example, an agent might report “Two build folders passed checks, totaling 1.8 GiB. The largest is `client/node_modules`. Gobble skipped `server/target` because a process has a file open. Nothing moved.”
 
-On macOS, use `gobble clean <path>` to check a specific folder. For a batch, run `gobble!` in an interactive terminal and review the fresh list before answering. Press Enter to cancel. Items in Trash continue using disk space.
+On macOS, use `gobble clean <path>` to check a specific folder. For a batch, run `gobble!` in an interactive terminal and review the fresh list before answering. On Windows, use `gobble all --apply` instead of `gobble!`. Press Enter to cancel. Items in Trash or the Recycle Bin continue using disk space.

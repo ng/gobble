@@ -39,7 +39,7 @@ fn chomp(width: usize, completed: usize, total: usize) -> String {
     line
 }
 
-const MAX_WORKERS: usize = 4;
+pub const MAX_WORKERS: usize = 4;
 
 #[derive(Default)]
 pub struct Activity {
@@ -56,7 +56,7 @@ fn short_path(path: &Path) -> String {
         .and_then(|dir| path.strip_prefix(dir).ok())
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(path);
-    short.to_string_lossy().escape_debug().to_string()
+    crate::platform::printable(&short.to_string_lossy())
 }
 
 // Keep the output directory visible even when the project path is long.
@@ -217,7 +217,7 @@ impl Progress {
     }
 
     pub fn show(&self, operation: &str, path: &Path) {
-        let path_text = || path.to_string_lossy().escape_debug().to_string();
+        let path_text = || crate::platform::printable(&path.to_string_lossy());
         match self {
             Self::Live(bar, activity) => {
                 *activity.lock().unwrap() = Activity {

@@ -1,9 +1,9 @@
 use std::{
     fs,
-    os::unix::fs::symlink,
-    path::PathBuf,
     process::{Command, Output},
 };
+#[cfg(unix)]
+use std::{os::unix::fs::symlink, path::PathBuf};
 mod common;
 use common::Fixture;
 impl Fixture {
@@ -60,7 +60,7 @@ fn preview_and_guards() {
 fn refuse_symlink_and_unknown_directory() {
     let f = Fixture::new("link");
     fs::create_dir(f.0.join("notes")).unwrap();
-    symlink("notes", f.0.join("target")).unwrap();
+    f.link("notes", "target");
     for path in ["target", "notes"] {
         assert!(!f.run(&["clean", path]).status.success());
     }
@@ -101,7 +101,11 @@ fn caches_measure_projects_without_reporting_trees() {
     assert_eq!(report["directories"].as_array().unwrap().len(), 1);
     let output = f.run(&["caches"]);
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("demo/target"));
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .replace('\\', "/")
+            .contains("demo/target")
+    );
 }
 
 #[test]
@@ -121,6 +125,7 @@ fn cleanup_requires_project_marker_and_ignore_rule() {
 }
 
 // Scope command doubles to one child. Parallel tests keep the real PATH.
+#[cfg(unix)]
 impl Fixture {
     fn with_tool(&self, name: &str, body: &str, args: &[&str]) -> Output {
         use std::os::unix::fs::PermissionsExt;
@@ -156,7 +161,7 @@ fn workspace_discovery_deduplicates_siblings_and_skips_hidden_projects() {
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join(".git"), "broken").unwrap();
     }
-    symlink("a", f.0.join("workspace/link")).unwrap();
+    f.link("workspace/a", "workspace/link");
     let out = f.run(&["--root", "workspace"]);
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
@@ -187,6 +192,7 @@ fn unreadable_checkout_and_invalid_repository_are_warnings() {
     assert_eq!(r["trees"].as_array().unwrap().len(), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn measurement_errors_are_visible_and_do_not_fabricate_sizes() {
     let f = Fixture::new("sizes");
@@ -224,14 +230,22 @@ fn unsafe_targets_and_failed_process_checks_cannot_apply() {
     f.git(&["add", "-f", "target/deep/data"]);
     reject("target", "untracked");
     f.git(&["reset", "--", "target/deep/data"]);
+    #[cfg(unix)]
     for response in ["exit 1", "exit 0", "echo warning >&2; echo partial"] {
-        let out = f.with_tool("lsof", response, &["clean", "target", "--apply"]);
+        // Linux refuses --apply before this check, so test the preview there.
+        let args: &[&str] = if cfg!(target_os = "macos") {
+            &["clean", "target", "--apply"]
+        } else {
+            &["clean", "target"]
+        };
+        let out = f.with_tool("lsof", response, args);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("Cannot check open files"));
         assert!(f.0.join("target/deep/data").exists());
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn scratch_scans_only_the_selected_users_session_folders() {
     // Claim a fresh high-numbered temporary namespace, never the real user's.
@@ -319,14 +333,15 @@ fn build_outputs_are_sorted_largest_first_and_skip_symlinks() {
     fs::create_dir(f.0.join("target")).unwrap();
     fs::create_dir(f.0.join(".build")).unwrap();
     f.write(".build/example", &"x".repeat(64 * 1024));
-    symlink(".build", f.0.join("node_modules")).unwrap();
+    f.link(".build", "node_modules");
     let r = f.report(&["caches", "--json"]);
     let dirs = r["directories"].as_array().unwrap();
     assert_eq!(dirs.len(), 2);
-    assert!(dirs[0]["path"].as_str().unwrap().ends_with("/.build"));
+    assert!(dirs[0]["path"].as_str().unwrap().ends_with(".build"));
     assert!(dirs[0]["bytes"].as_u64() > dirs[1]["bytes"].as_u64());
 }
 
+#[cfg(unix)]
 #[test]
 fn discovery_warns_on_unreadable_child_and_scans_siblings() {
     let f = Fixture::new("partial");
@@ -379,7 +394,7 @@ fn verbose_logs_operations_separately_from_json() {
     assert!(out.status.success());
     let log = String::from_utf8(out.stderr).unwrap();
     assert!(log.contains("Listing worktrees"));
-    assert!(log.contains(&format!("Measuring  {}/target", f.0.display())));
+    assert!(log.contains(&format!("Measuring  {}", f.0.join("target").display())));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["directories"].as_array().unwrap().len(), 1);
 }
@@ -473,6 +488,7 @@ fn empty_batch_omits_stats_and_distinguishes_skipped_folders() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn failed_measurements_do_not_imply_cleanup_checks_ran() {
     let f = Fixture::new("unmeasured");
@@ -492,6 +508,7 @@ fn failed_measurements_do_not_imply_cleanup_checks_ran() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn denied_measurements_and_unresolvable_outputs_do_not_block_siblings() {
     let f = Fixture::new("partial-measurement");
@@ -515,12 +532,12 @@ fn denied_measurements_and_unresolvable_outputs_do_not_block_siblings() {
 
 #[test]
 fn local_history_records_missed_outputs_and_rejections() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new("history");
     let run = |args: &[&str], enabled: bool| {
         Command::new(env!("CARGO_BIN_EXE_gobble"))
             .current_dir(&f.0)
             .env("HOME", &f.0)
+            .env("LOCALAPPDATA", &f.0)
             .env_remove("XDG_STATE_HOME")
             .env("GOBBLE_LOG", if enabled { "1" } else { "0" })
             .args(args)
@@ -528,7 +545,9 @@ fn local_history_records_missed_outputs_and_rejections() {
             .unwrap()
     };
     let log =
-        f.0.join(if cfg!(target_os = "macos") {
+        f.0.join(if cfg!(windows) {
+            "Gobble"
+        } else if cfg!(target_os = "macos") {
             "Library/Logs/Gobble"
         } else {
             ".local/state/gobble"
@@ -547,7 +566,11 @@ fn local_history_records_missed_outputs_and_rejections() {
     assert!(run(&["all", "--json"], true).status.success());
     let history = fs::read_to_string(&log).unwrap();
     assert!(!history.contains("private contents"));
-    assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
     let entries: Vec<serde_json::Value> = history
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -584,4 +607,96 @@ fn local_history_records_missed_outputs_and_rejections() {
     assert!(run(&args, true).status.success());
     assert!(log.with_file_name("history.previous.jsonl").exists());
     assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn reports_say_when_a_folder_was_last_used() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let f = Fixture::new("age");
+    fs::create_dir(f.0.join("target")).unwrap();
+    let file = fs::File::create(f.0.join("target/data")).unwrap();
+    // The entry is newer than its directory, as after a write to an existing file.
+    let time = SystemTime::now() + Duration::from_secs(3600);
+    file.set_modified(time).unwrap();
+    drop(file);
+    let report = f.report(&["caches", "--json"]);
+    let expected = time.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(report["directories"][0]["last_used_unix"], expected);
+    let text = String::from_utf8(f.run(&["caches"]).stdout).unwrap();
+    assert!(text.contains("last used today"), "{text}");
+}
+
+fn unity_project(name: &str) -> Fixture {
+    let f = Fixture::new(name);
+    for dir in ["Assets", "Library", "Logs", "ProjectSettings", "Temp"] {
+        fs::create_dir_all(f.0.join("game").join(dir)).unwrap();
+    }
+    f.write("game/ProjectSettings/ProjectVersion.txt", "");
+    f.write("game/Library/ArtifactDB-lock", "");
+    f.write("game/Temp/UnityLockfile", "");
+    f.write(
+        ".gitignore",
+        "/game/Library/\n/game/Logs/\n/game/Temp/\n/game/Assets/\n",
+    );
+    f
+}
+
+#[test]
+fn unity_folders_are_offered_except_for_logs_and_sources() {
+    let f = unity_project("unity");
+    let scan = f.report(&["--json"]);
+    assert_eq!(scan["directories"].as_array().unwrap().len(), 3);
+    let all = f.report(&["all", "--json"]);
+    let mut names: Vec<_> = all["directories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            let path = std::path::Path::new(d["path"].as_str().unwrap());
+            path.strip_prefix(f.0.join("game")).unwrap().to_owned()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Library", "Temp"].map(std::path::PathBuf::from));
+    assert!(all["warnings"].to_string().contains("old logs"));
+    let preview = f.run(&["clean", "game/Library"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("next start is slow"));
+    assert!(!f.run(&["clean", "game/Assets"]).status.success());
+    assert!(f.0.join("game/Library/ArtifactDB-lock").exists());
+}
+
+#[test]
+fn open_unity_projects_are_refused() {
+    let f = unity_project("unity-open");
+    let _editor = fs::File::open(f.0.join("game/Temp/UnityLockfile")).unwrap();
+    let out = f.run(&["clean", "game/Library", "--json"]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("Unity has this project open"), "{error}");
+    let all = f.report(&["all", "--json"]);
+    assert!(all["directories"].as_array().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn scratch_measures_session_folders_in_the_temp_directory() {
+    let f = Fixture::new("scratch");
+    let scan = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_gobble"))
+            .env("GOBBLE_LOG", "0")
+            .env("TEMP", &f.0)
+            .env("TMP", &f.0)
+            .args(["scratch", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["directories"].as_array().unwrap().len()
+    };
+    assert_eq!(scan(), 0);
+    fs::create_dir_all(f.0.join("claude/app/123/scratchpad")).unwrap();
+    fs::create_dir_all(f.0.join("claude/app/456/other")).unwrap();
+    f.link("claude/app/123", "claude/app/linked");
+    assert_eq!(scan(), 1);
 }

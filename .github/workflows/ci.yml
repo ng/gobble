@@ -32,6 +32,22 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable && rustup default stable
+        shell: bash
+      - run: rustup component add clippy
+      - run: cargo build --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
   coverage:
     runs-on: macos-latest
     timeout-minutes: 15
@@ -67,14 +83,14 @@ jobs:
 
   release:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [check, coverage]
+    needs: [check, platforms, coverage]
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml
 
   release-pr:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [check, coverage, release]
+    needs: [check, platforms, coverage, release]
     runs-on: ubuntu-latest
     permissions:
       contents: write

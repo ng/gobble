@@ -60,6 +60,8 @@ jobs:
             target: x86_64-apple-darwin
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -68,6 +70,7 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
       - name: Build and exercise native binary
+        if: runner.os != 'Windows'
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ needs.plan.outputs.tag }}
@@ -82,10 +85,32 @@ jobs:
           cp "$GITHUB_WORKSPACE/scripts/gobble!" .
           './gobble!' --help | grep -q -- '--apply'
           tar -czf "$GITHUB_WORKSPACE/gobble-$TAG-$TARGET.tar.gz" gobble 'gobble!'
+      - name: Build and exercise Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          # Run without the Visual C++ runtime.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup update stable
+          rustup default stable
+          cargo build --locked --release --target $env:TARGET
+          $gobble = "target/$env:TARGET/release/gobble.exe"
+          if ((& $gobble --version) -ne "gobble $($env:TAG.TrimStart('v'))") { throw 'Unexpected version' }
+          $empty = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'empty')
+          $report = & $gobble scan --json --root $empty | ConvertFrom-Json
+          if ($report.warnings.Count -ne 0) { throw 'Unexpected warnings' }
+          Compress-Archive $gobble "gobble-$env:TAG-$env:TARGET.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
-          path: gobble-*.tar.gz
+          path: |
+            gobble-*.tar.gz
+            gobble-*.zip
           if-no-files-found: error
 
   publish:
@@ -106,11 +131,11 @@ jobs:
           pattern: binary-*
           merge-multiple: true
           path: dist
-      - name: Publish all three archives together
+      - name: Publish all four archives together
         working-directory: dist
         run: |
           set -euo pipefail
-          archives=(gobble-"$TAG"-{aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu}.tar.gz)
+          archives=(gobble-"$TAG"-{aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu}.tar.gz gobble-"$TAG"-x86_64-pc-windows-msvc.zip)
           sha256sum "${archives[@]}" > SHA256SUMS
           gh release create "$TAG" --target "$COMMIT" --title "Gobble $TAG" --generate-notes "${archives[@]}" SHA256SUMS
 

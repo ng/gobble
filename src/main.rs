@@ -1,4 +1,4 @@
-//! Gobble inspects development workspaces on macOS.
+//! Gobble inspects development workspaces on macOS, Linux and Windows.
 //!
 //! [Workspace scans](audit::scan) combine Git metadata with per-directory
 //! disk usage. [Scratchpad scans](audit::scratch) stay separate because a
@@ -17,12 +17,18 @@
 
 mod audit;
 mod clean;
-mod command;
 mod history;
+mod platform;
 mod progress;
+mod unity;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use platform::{TRASH, Trash};
 use progress::{Mode, Progress};
 use std::{
     io::{self, IsTerminal, Write},
@@ -71,7 +77,7 @@ enum Action {
     Caches,
     /// Preview all build directories and report any failed checks
     All {
-        /// Ask before moving all directories that pass the preview to Trash
+        /// Ask before moving all directories that pass the preview to the Trash or Recycle Bin
         #[arg(long)]
         apply: bool,
     },
@@ -82,7 +88,7 @@ enum Action {
     /// Preview one explicit build directory. Independent of --root
     Clean {
         path: PathBuf,
-        /// Move this directory to the macOS Trash after checking it again
+        /// Move this directory to the macOS Trash or Windows Recycle Bin after checking it again
         #[arg(long)]
         apply: bool,
     },
@@ -158,32 +164,29 @@ fn run(cli: &Cli, snapshot: &mut Option<audit::Report>) -> Result<()> {
         if matches!(action, Action::All { apply: true }) {
             let paths = report.passed_paths();
             if !paths.is_empty() {
-                anyhow::ensure!(
-                    cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/trash").is_file(),
-                    "Moving to Trash requires macOS with /usr/bin/trash"
-                );
+                let trash = Trash::system();
+                trash.require()?;
                 print!(
-                    "\n{}  Move the {} listed folders to Trash? [y/N] ",
+                    "\n{}  Move the {} listed folders to {TRASH}? [y/N] ",
                     Mode::Write.label(),
                     paths.len()
                 );
                 io::stdout().flush()?;
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
-                confirm_batch(&answer, &paths, std::path::Path::new("/usr/bin/trash"))?;
+                confirm_batch(&answer, &paths, &trash)?;
             }
         }
     }
     Ok(())
 }
 
-fn confirm_batch(
-    answer: &str,
-    paths: &[(&std::path::Path, u64)],
-    trash: &std::path::Path,
-) -> Result<()> {
+fn confirm_batch(answer: &str, paths: &[(&std::path::Path, u64)], trash: &Trash) -> Result<()> {
     if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        println!("{}  Moving confirmed folders to Trash", Mode::Write.label());
+        println!(
+            "{}  Moving confirmed folders to {TRASH}",
+            Mode::Write.label()
+        );
         clean::apply_batch(paths, trash)?;
     } else {
         println!("Cancelled. Nothing moved.");

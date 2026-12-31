@@ -1,5 +1,9 @@
 use super::Report;
-use crate::{Action, Progress, progress::Mode};
+use crate::{
+    Action, Progress,
+    platform::{self, TRASH, Trash},
+    progress::Mode,
+};
 use console::{Term, measure_text_width, style};
 use indicatif::HumanBytes;
 use std::path::Path;
@@ -9,12 +13,13 @@ fn location(path: &Path) -> String {
     let home = std::env::home_dir();
     let path = match home.as_ref().and_then(|h| path.strip_prefix(h).ok()) {
         Some(relative) => {
-            text.push_str("~/");
+            text.push('~');
+            text.push(std::path::MAIN_SEPARATOR);
             relative
         }
         None => path,
     };
-    text.extend(path.to_string_lossy().chars().flat_map(char::escape_debug));
+    text.push_str(&platform::printable(&path.to_string_lossy()));
     text
 }
 
@@ -34,17 +39,16 @@ fn shell_path(path: &Path) -> Option<String> {
     if text.chars().any(char::is_control) {
         return None;
     }
-    if text
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
-    {
-        return Some(text.to_owned());
-    }
-    Some(format!("'{}'", text.replace('\'', "'\\''")))
+    platform::shell_quote(text)
 }
 
 fn size_label(bytes: u64) -> console::StyledObject<String> {
     style(format!("{:>11}", HumanBytes(bytes).to_string()))
+}
+
+/// A fixed-width column, so the paths after it stay aligned.
+fn age_label(size: &super::Size) -> String {
+    format!("{:<13}", size.age().unwrap_or_default())
 }
 
 fn display_path(path: &Path, cwd: Option<&Path>) -> std::path::PathBuf {
@@ -67,8 +71,8 @@ impl Report {
             for (d, check) in self.candidates(&progress) {
                 let path = location(&relative(&d.path));
                 match check {
-                    Ok(()) => previews.push((d.bytes, path)),
-                    Err(reason) => skipped.push((d.bytes, path, reason.to_string())),
+                    Ok(()) => previews.push((d.bytes, age_label(d), path)),
+                    Err(reason) => skipped.push((d.bytes, age_label(d), path, reason.to_string())),
                 }
             }
         }
@@ -83,12 +87,12 @@ impl Report {
         println!("🦛  {title}  ·  {}", Mode::for_action(action).label());
         let mut metrics = Vec::new();
         let label = match action {
-            Action::Scan | Action::Caches => Some("Build folders"),
-            Action::All { .. } => Some("Eligible for Trash"),
-            Action::Scratch => Some("Scratchpads"),
-            Action::Clean { apply: true, .. } => Some("Moved to Trash"),
-            Action::Clean { apply: false, .. } => Some("Selected folder"),
-            Action::Inspect { .. } => Some("Inspected folder"),
+            Action::Scan | Action::Caches => Some("Build folders".to_owned()),
+            Action::All { .. } => Some(format!("Eligible for {TRASH}")),
+            Action::Scratch => Some("Scratchpads".into()),
+            Action::Clean { apply: true, .. } => Some(format!("Moved to {TRASH}")),
+            Action::Clean { apply: false, .. } => Some("Selected folder".into()),
+            Action::Inspect { .. } => Some("Inspected folder".into()),
             Action::Trees => None,
         };
         if let Some(label) = label
@@ -149,57 +153,63 @@ impl Report {
             }
         }
 
-        if let Some((largest, _)) = previews.first() {
+        if let Some((largest, ..)) = previews.first() {
             let width = usize::from(Term::stdout().size().1);
             let bars = previews.len() > 1
                 && previews
                     .iter()
-                    .all(|(_, path)| 29 + measure_text_width(path) <= width);
-            let subtotal = previews.iter().map(|(bytes, _)| bytes).sum::<u64>();
+                    .all(|(.., path)| 44 + measure_text_width(path) <= width);
+            let subtotal = previews.iter().map(|(bytes, ..)| bytes).sum::<u64>();
             println!(
                 "\n  {}  {}",
                 style("Build folders to check").bold(),
                 style(HumanBytes(subtotal)).cyan()
             );
-            for (bytes, path) in &previews {
+            for (bytes, age, path) in &previews {
                 let bar = if bars {
                     format!("{}  ", meter(*bytes, *largest))
                 } else {
                     String::new()
                 };
-                println!("  {}  {bar}{path}", size_label(*bytes).cyan().bold());
+                println!(
+                    "  {}  {bar}{}  {path}",
+                    size_label(*bytes).cyan().bold(),
+                    style(age).dim()
+                );
             }
         }
         if !skipped.is_empty() {
             println!("\n  {}", style("Skipped").yellow().bold());
             let longest = skipped
                 .iter()
-                .map(|(_, path, _)| measure_text_width(path))
+                .map(|(_, _, path, _)| measure_text_width(path))
                 .max()
                 .unwrap_or_default();
-            for (bytes, path, reason) in &skipped {
+            for (bytes, age, path, reason) in &skipped {
                 let padding = " ".repeat(longest - measure_text_width(path));
                 println!(
-                    "  {}  {path}{padding}  {}",
+                    "  {}  {}  {path}{padding}  {}",
                     size_label(*bytes).dim(),
+                    style(age).dim(),
                     style(reason).dim()
                 );
             }
         }
         if !scan && !self.directories.is_empty() {
             let heading = match action {
-                Action::All { apply: true } => "Move to Trash if you confirm",
-                Action::All { apply: false } => "Passed cleanup checks",
-                Action::Clean { apply: false, .. } => "Cleanup preview",
-                Action::Clean { apply: true, .. } => "Moved to Trash",
-                Action::Inspect { .. } => "Measured only",
-                _ => "Scratchpads",
+                Action::All { apply: true } => format!("Move to {TRASH} if you confirm"),
+                Action::All { apply: false } => "Passed cleanup checks".into(),
+                Action::Clean { apply: false, .. } => "Cleanup preview".into(),
+                Action::Clean { apply: true, .. } => format!("Moved to {TRASH}"),
+                Action::Inspect { .. } => "Measured only".into(),
+                _ => "Scratchpads".into(),
             };
             println!("\n  {}", style(heading).bold());
             for d in &self.directories {
                 println!(
-                    "  {}  {}",
+                    "  {}  {}  {}",
                     size_label(d.bytes).cyan().bold(),
+                    style(age_label(d)).dim(),
                     if matches!(action, Action::All { apply: true }) {
                         location(&d.path)
                     } else {
@@ -208,18 +218,23 @@ impl Report {
                 );
             }
         }
+        if !matches!(action, Action::Scratch | Action::Clean { apply: true, .. }) {
+            for (name, note) in self.notes() {
+                println!("\n  {}  {note}.", style(name).yellow().bold());
+            }
+        }
         match action {
             Action::Clean { apply: false, .. } => {
                 println!(
                     "\n  Preview only. Nothing was moved. Review the contents before proceeding."
                 );
-                if !cfg!(target_os = "macos") || !Path::new("/usr/bin/trash").is_file() {
-                    println!("  Moving to Trash requires macOS with /usr/bin/trash.");
+                if let Err(reason) = Trash::system().require() {
+                    println!("  {reason}.");
                 } else if let Some(path) =
                     self.directories.first().and_then(|d| shell_path(&d.path))
                 {
                     println!(
-                        "  To move this directory to Trash, run\n\n    {} {path} --apply",
+                        "  To move this directory to {TRASH}, run\n\n    {} {path} --apply",
                         style("gobble clean").bold()
                     );
                 }
@@ -227,7 +242,7 @@ impl Report {
             Action::All { apply: true } if !self.directories.is_empty() => {}
             Action::Inspect { .. } | Action::All { .. } | Action::Clean { apply: true, .. } => {
                 if let Some(message) = &self.action {
-                    println!("\n  {}", message.escape_debug());
+                    println!("\n  {}", platform::printable(message));
                 }
             }
             Action::Trees => {
@@ -261,7 +276,7 @@ impl Report {
                 style(format!("gobble all{suffix}")).cyan().bold()
             );
         }
-        if cfg!(target_os = "macos")
+        if cfg!(any(target_os = "macos", windows))
             && (!previews.is_empty()
                 || (matches!(action, Action::All { apply: false }) && !self.directories.is_empty()))
         {
@@ -273,7 +288,7 @@ impl Report {
                 };
             let spacing = if previews.is_empty() { "\n  " } else { "  " };
             println!(
-                "{spacing}{}  Review and confirm before moving to Trash",
+                "{spacing}{}  Review and confirm before moving to {TRASH}",
                 style(format!("{cmd}{suffix}")).bold()
             );
         }
@@ -287,6 +302,7 @@ fn meters_scale_to_the_largest_directory() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn preview_paths_are_single_shell_arguments() {
     let path = Path::new("/tmp/it's a $project/target");
@@ -308,14 +324,18 @@ fn displayed_paths_are_relative_only_inside_the_current_directory() {
         ("/workspace/-app/target", "./-app/target"),
         ("/workspace-other/target", "/workspace-other/target"),
     ] {
-        assert_eq!(display_path(Path::new(input), cwd).as_os_str(), expected);
+        let shown = display_path(Path::new(input), cwd);
+        assert_eq!(shown.to_str().unwrap().replace('\\', "/"), expected);
     }
 }
 
 #[test]
 fn home_paths_are_abbreviated_only_for_display() {
     let home = std::env::home_dir().unwrap();
-    assert_eq!(location(&home.join("project/target")), "~/project/target");
+    assert_eq!(
+        location(&home.join("project").join("target")).replace('\\', "/"),
+        "~/project/target"
+    );
     assert_eq!(
         shell_path(Path::new("project/target")).unwrap(),
         "project/target"
@@ -331,6 +351,8 @@ fn scratch_reports_handle_empty_and_populated_namespaces() {
     report.directories.push(super::Size {
         path: "/tmp/test/scratchpad".into(),
         bytes: 1024,
+        last_used_unix: None,
+        note: None,
     });
     render(&report);
     assert!(report.action.is_none());

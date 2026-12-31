@@ -1,8 +1,11 @@
-use crate::command::ReadCommand;
 mod disk;
 mod terminal;
 
-use crate::{Progress, clean};
+use crate::{
+    Progress, clean,
+    platform::{self, ReadCommand},
+    unity,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::io::{self, IsTerminal};
@@ -11,6 +14,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Pairs of checkout-relative build paths and the project markers required for cleanup.
@@ -51,12 +55,45 @@ impl Tree {
 struct Size {
     path: PathBuf,
     bytes: u64,
+    /// Newest change of the directory or an entry directly in it, in Unix seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_used_unix: Option<u64>,
+    /// What a cleanup of this directory costs later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
+}
+impl Size {
+    fn age(&self) -> Option<String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Some(age(now.as_secs().saturating_sub(self.last_used_unix?)))
+    }
+}
+
+fn age(seconds: u64) -> String {
+    match seconds / 86400 {
+        0 => "today".into(),
+        1 => "1 day ago".into(),
+        days => format!("{days} days ago"),
+    }
+}
+
+// Writing a file doesn't change the time of its directory, so look at the entries too.
+// Read each entry itself, because Windows directory listings can hold outdated times.
+fn last_used(path: &Path) -> Option<u64> {
+    let entries = fs::read_dir(path).ok()?.flatten().map(|e| e.path());
+    std::iter::once(path.to_owned())
+        .chain(entries)
+        .filter_map(|p| p.symlink_metadata().ok()?.modified().ok())
+        .max()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 #[derive(Default, Serialize)]
 /// The JSON report shared by terminal output and automation.
 ///
-/// Directory sizes are allocated bytes measured by `du`. Hard links and
+/// Directory sizes are allocated bytes. Hard links and
 /// filesystem clones can share storage across entries. Check `warnings`
 /// before treating an empty result as evidence that nothing was found.
 pub struct Report {
@@ -106,12 +143,19 @@ impl Report {
         // A read-only batch shares one snapshot. Applying always checks again.
         let files = if checks.iter().any(Result::is_ok) {
             progress.show("Checking open files", Path::new(""));
-            clean::open_files()?
+            let passed = self.directories.iter().zip(&checks);
+            let passed = passed.filter(|(_, check)| check.is_ok());
+            Some(platform::open_files(
+                &passed.map(|(d, _)| d.path.as_path()).collect::<Vec<_>>(),
+            )?)
         } else {
-            Vec::new()
+            None
         };
         for (d, check) in self.directories.into_iter().zip(checks) {
-            let result = check.and_then(|_| clean::check_busy(&d.path, &files));
+            let result = check.and_then(|_| {
+                let files = files.as_ref().context("Cannot check open files")?;
+                clean::check_busy(&d.path, files)
+            });
             match result {
                 Ok(()) => passed.push(d),
                 Err(error) => {
@@ -180,10 +224,16 @@ impl Report {
         }
         for d in &self.directories {
             println!(
-                "{:>10.1} MiB  {}",
+                "{:>10.1} MiB  {}{}",
                 d.bytes as f64 / 1048576.,
-                d.path.display()
+                d.path.display(),
+                d.age()
+                    .map(|age| format!("  last used {age}"))
+                    .unwrap_or_default()
             );
+        }
+        for (name, note) in self.notes() {
+            println!("{name}: {note}.");
         }
         if let Some(msg) = &self.action {
             println!("{msg}");
@@ -195,6 +245,14 @@ impl Report {
                 self.directories.iter().map(|d| d.bytes).sum::<u64>() as f64 / 1073741824.
             );
         }
+    }
+    /// Each cleanup note once, with the folder name it applies to.
+    fn notes(&self) -> BTreeSet<(String, &'static str)> {
+        let named = |d: &Size| {
+            let name = d.path.file_name()?.to_string_lossy().into_owned();
+            Some((name, d.note?))
+        };
+        self.directories.iter().filter_map(named).collect()
     }
     pub fn print_warnings(&self, compact: bool) {
         // Batch skips are appended after discovery and measurement warnings.
@@ -217,7 +275,7 @@ impl Report {
         }
         for w in &self.warnings[..self.warnings.len() - skipped] {
             if io::stderr().is_terminal() {
-                eprintln!("Warning: {}", w.escape_debug());
+                eprintln!("Warning: {}", platform::printable(w));
             } else {
                 eprintln!("Warning: {w}");
             }
@@ -229,20 +287,11 @@ impl Report {
         Ok(())
     }
     fn size(path: &Path) -> Result<Size> {
-        let out = Command::new("du").args(["-skx"]).arg(path).read_output()?;
-        if !out.status.success() {
-            let message = String::from_utf8_lossy(&out.stderr);
-            let reason = message.lines().next().unwrap_or("du failed");
-            anyhow::bail!("Could not measure {}: {reason}", path.display());
-        }
-        let kb: u64 = std::str::from_utf8(&out.stdout)?
-            .split_whitespace()
-            .next()
-            .context("Missing size")?
-            .parse()?;
         Ok(Size {
             path: path.into(),
-            bytes: kb * 1024,
+            bytes: platform::measure(path)?,
+            last_used_unix: last_used(path),
+            note: unity::note(path),
         })
     }
 
@@ -264,7 +313,11 @@ impl Report {
 fn skip_reason(reason: &str) -> &'static str {
     if reason.starts_with("Protected entry:") {
         "protected"
-    } else if reason.contains("Permission denied") || reason.contains("Operation not permitted") {
+    } else if reason.contains("Permission denied")
+        || reason.contains("Operation not permitted")
+        // Windows translates its message, but not the number.
+        || cfg!(windows) && reason.contains("(os error 5)")
+    {
         "permission denied"
     } else if reason.contains("Timed out") {
         "timed out"
@@ -288,7 +341,7 @@ fn skipped_reasons_keep_paths_out_of_the_summary() {
 }
 
 fn collect_output(paths: &mut Vec<PathBuf>, path: PathBuf, warnings: &mut Vec<String>) {
-    match path.canonicalize() {
+    match platform::canonicalize(&path) {
         Ok(real) if real == path && real.is_dir() => paths.push(path),
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             warnings.push(format!("Could not inspect {}: {error}", path.display()))
@@ -299,7 +352,7 @@ fn collect_output(paths: &mut Vec<PathBuf>, path: PathBuf, warnings: &mut Vec<St
 
 pub fn inspect_output(input: &Path, progress: &Progress) -> Result<Report> {
     ensure!(!input.is_symlink(), "Refusing a directory symlink");
-    let path = input.canonicalize()?;
+    let path = platform::canonicalize(input)?;
     ensure!(path.is_dir(), "Expected a directory");
     let mut report = Report::default();
     report.measure(&path, progress)?;
@@ -435,12 +488,12 @@ fn inspect(t: &mut Tree, repo: &Path, progress: &Progress) -> Result<()> {
 /// Discover repositories at or below `root` and follow Git's worktree registrations.
 ///
 /// `trees` enables local status and commit containment checks for linked
-/// worktrees. `caches` measures [OUTPUTS] for all checkouts, including the
-/// primary one. Paths outside the search root can appear in either report.
+/// worktrees. `caches` measures [OUTPUTS] and generated Unity folders for all
+/// checkouts, including the primary one. Paths outside the search root can appear in either report.
 /// No network fetch is requested, so remote-tracking refs may be stale.
 pub fn scan(root: &Path, trees: bool, caches: bool, progress: &Progress) -> Result<Report> {
     progress.show("Finding repositories", root);
-    let root = root.canonicalize()?;
+    let root = platform::canonicalize(root)?;
     let mut report = Report {
         disk: disk::Disk::at(&root),
         ..Report::default()
@@ -465,12 +518,20 @@ pub fn scan(root: &Path, trees: bool, caches: bool, progress: &Progress) -> Resu
         };
         for (i, record) in list.split("\0\0").filter(|s| !s.is_empty()).enumerate() {
             let mut t = parse(record)?;
+            t.path = platform::git_path(&t.path);
             if !seen.insert(t.path.clone()) {
                 continue;
             }
             if caches && !t.prunable {
                 for (name, _) in OUTPUTS {
                     collect_output(&mut paths, t.path.join(name), &mut report.warnings);
+                }
+                let mut projects = Vec::new();
+                unity::projects(&t.path, 3, &mut projects, &mut report.warnings);
+                for project in projects {
+                    for name in unity::FOLDERS {
+                        collect_output(&mut paths, project.join(name), &mut report.warnings);
+                    }
                 }
             }
             if trees && i != 0 {
@@ -488,17 +549,15 @@ pub fn scan(root: &Path, trees: bool, caches: bool, progress: &Progress) -> Resu
 ///
 /// An absent namespace is a successful, empty result.
 pub fn scratch(progress: &Progress) -> Result<Report> {
-    let id = Command::new("id").arg("-u").read_output()?;
-    let uid: u32 = std::str::from_utf8(&id.stdout)?.trim().parse()?;
     let mut report = Report::default();
     let mut paths = Vec::new();
-    let root = PathBuf::from(format!("/tmp/claude-{uid}"));
+    let root = platform::scratch_root()?;
     progress.show("Finding scratchpads", &root);
     if !root.try_exists()? {
         return Ok(report);
     }
     ensure!(!root.is_symlink(), "Unexpected scratchpad symlink");
-    for project in fs::read_dir(root.canonicalize()?)? {
+    for project in fs::read_dir(platform::canonicalize(&root)?)? {
         let project = project?;
         if !project.file_type()?.is_dir() {
             continue;
@@ -520,4 +579,31 @@ fn parses_locked_detached() {
     let t = parse("worktree /tmp/a b\0HEAD 123\0detached\0locked in use").unwrap();
     assert!(t.locked && t.branch.is_none());
     assert_eq!(t.path, Path::new("/tmp/a b"));
+}
+
+#[test]
+fn age_is_given_in_whole_days() {
+    for (seconds, expected) in [
+        (0, "today"),
+        (86399, "today"),
+        (86400, "1 day ago"),
+        (30 * 86400, "30 days ago"),
+    ] {
+        assert_eq!(age(seconds), expected);
+    }
+}
+
+#[test]
+fn last_use_includes_files_written_after_the_directory_changed() {
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("gobble-last-used-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let file = fs::File::create(dir.join("cache")).unwrap();
+    let later = SystemTime::now() + Duration::from_secs(5 * 86400);
+    file.set_modified(later).unwrap();
+    drop(file);
+    let expected = later.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(last_used(&dir), Some(expected));
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(last_used(&dir).is_none());
 }
