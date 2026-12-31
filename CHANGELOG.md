@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/ng/gobble/compare/v0.2.0...v0.3.0) - 2026-12-31
+
+### Added
+
+- support Windows and Unity projects ([#8](https://github.com/ng/gobble/pull/8))
+- verify older Swift app rollbacks for individual cleanup ([#7](https://github.com/ng/gobble/pull/7))
+- keep local diagnostic history and inspect missed build outputs ([#4](https://github.com/ng/gobble/pull/4))
+
+### Other
+
+- limit routine agent audits to substantial build batches ([#6](https://github.com/ng/gobble/pull/6))
+- update Homebrew formula for v0.2.0
+
 ## [0.2.0](https://github.com/ng/gobble/compare/v0.1.0...v0.2.0) - 2026-12-28
 
 ### Added
