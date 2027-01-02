@@ -21,6 +21,13 @@ const LOCKS: &[&str] = &[
     "Library/SourceAssetDB-lock",
 ];
 
+/// Databases that Unity recreates, relative to `Library`.
+const CACHE_DATABASES: &[&str] = &[
+    "ShaderCache.db",
+    "DataStore/uds.db",
+    "PackageManager/install.db",
+];
+
 /// Whether the name alone could be a generated Unity folder.
 pub fn is_folder(path: &Path) -> bool {
     path.file_name()
@@ -60,14 +67,16 @@ pub fn is_cache_database(file: &Path) -> bool {
     if name.starts_with('.') || !name.ends_with(".db") {
         return false;
     }
-    let library = if parent.ends_with("Library/Search") {
-        parent.parent().unwrap_or(parent)
-    } else if parent.ends_with("Library") && name == "ShaderCache.db" {
+    let library = if parent.ends_with("Library") {
         parent
     } else {
-        return false;
+        parent.parent().unwrap_or(parent)
     };
-    project_of(library).is_some()
+    let known = parent.ends_with("Library/Search")
+        || CACHE_DATABASES
+            .iter()
+            .any(|database| file == library.join(database));
+    known && project_of(library).is_some()
 }
 
 /// Find projects in a checkout, up to `depth` levels below it.

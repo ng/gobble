@@ -87,11 +87,27 @@ fn an_open_editor_blocks_every_folder_of_the_project() {
 fn cache_databases_pass_but_other_databases_stay_protected() {
     let f = project("unity-databases");
     let library = f.0.join("game/Library");
-    fs::create_dir_all(library.join("Search")).unwrap();
-    f.write("game/Library/ShaderCache.db", "");
-    f.write("game/Library/Search/propertyDatabase.db", "");
+    for name in ["Search", "DataStore", "PackageManager", "Other"] {
+        fs::create_dir_all(library.join(name)).unwrap();
+    }
+    for name in [
+        "ShaderCache.db",
+        "Search/propertyDatabase.db",
+        "DataStore/uds.db",
+        "PackageManager/install.db",
+    ] {
+        f.write(&format!("game/Library/{name}"), "");
+    }
     clean::validate(&library).unwrap();
-    for name in ["Search/.env.db", "Search/id.key", "notes.db"] {
+    for name in [
+        "Search/.env.db",
+        "Search/id.key",
+        "notes.db",
+        "uds.db",
+        "DataStore/notes.db",
+        "PackageManager/uds.db",
+        "Other/uds.db",
+    ] {
         let path = format!("game/Library/{name}");
         f.write(&path, "keep");
         let error = clean::validate(&library).unwrap_err().to_string();
